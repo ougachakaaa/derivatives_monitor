@@ -37,22 +37,80 @@ def read_json(path, limit=8 * 1024 * 1024):
 RECEIVE_WINDOW_US = 30_000_000
 
 
-def reception_snapshot(directory, snapshot):
+def reception_snapshot(directory, snapshot, targets):
     try:
         with (directory / '.collector-coverage.tsv').open(encoding='ascii') as stream:
-            identity = stream.readline().rstrip('\n').split('\t')
-            run, generation, time_us = identity
-            if run != snapshot.get('run_id') or abs(int(time_us) - snapshot['updated_us']) > 3_000_000:
-                return None, None
+            header = stream.readline(256)
+            if not header.endswith('\n'):
+                raise ValueError('invalid reception header')
+            version, run, time_us, generation = header[:-1].split('\t')
+            if version != 'v2':
+                return None, None, 'invalid_reception_evidence'
+            if run != snapshot['run_id']:
+                return None, None, 'reception_run_mismatch'
+            if time_us != str(snapshot['heartbeat_us']):
+                return None, None, 'reception_publication_mismatch'
             received = {}
-            for line in stream:
+            while line := stream.readline(128):
                 code, day, timestamp = line.rstrip('\n').split('\t')
+                if not line.endswith('\n') or code in received or code not in targets:
+                    raise ValueError('invalid reception row')
+                parse_day(day)
                 received[code] = (day, int(timestamp))
-                if len(received) > 10000:
-                    raise ValueError('too many reception rows')
-            return generation or None, received
-    except (OSError, ValueError, KeyError):
-        return None, None
+            return generation or None, received, None
+    except FileNotFoundError:
+        return None, None, 'missing_reception_evidence'
+    except (OSError, ValueError):
+        return None, None, 'invalid_reception_evidence'
+
+
+def read_reception(directory, index_only):
+    runtime = read_runtime_status(directory)
+    heartbeat = diagnostic(runtime)
+    generation = reception = reason = None
+    if not index_only:
+        if heartbeat['process_alive']:
+            snapshot, instruments = runtime
+            generation, _, _ = reception_snapshot(directory, snapshot, {row['instrument_id'] for row in instruments})
+        return runtime, heartbeat, generation, reception, reason
+    for attempt in range(2):
+        if not heartbeat['process_alive']:
+            reason = 'runtime_' + heartbeat['status']
+            break
+        snapshot, instruments = runtime
+        generation, reception, reason = reception_snapshot(directory, snapshot,
+                                                           {row['instrument_id'] for row in instruments})
+        # A delayed reader may outlive the Runtime freshness limit.
+        heartbeat = diagnostic(runtime)
+        if reception is not None and heartbeat['process_alive']:
+            break
+        if not heartbeat['process_alive']:
+            generation = reception = None
+            reason = 'runtime_' + heartbeat['status']
+        if attempt == 0:
+            runtime = read_runtime_status(directory)
+            heartbeat = diagnostic(runtime)
+    return runtime, heartbeat, generation, reception, reason
+
+
+def receive_fact(instrument, evidence, target_day, window_start_us, as_of_us, unavailable):
+    if unavailable:
+        return None, None, unavailable
+    if evidence is None:
+        if instrument['received'] == 0:
+            return (False, None, None) if target_day else (None, None, 'target_day_unknown')
+        return None, None, 'missing_instrument_evidence'
+    day, stamp = evidence
+    if stamp != instrument['last_received_us'] or not 0 < stamp <= as_of_us:
+        return None, None, 'reception_timestamp_mismatch'
+    if not target_day:
+        return None, day, 'target_day_unknown'
+    if stamp < window_start_us:
+        return False, day, None
+    if day != target_day:
+        # The last callback may have superseded a callback for target_day in the same window.
+        return None, day, 'other_trading_day'
+    return True, day, None
 
 
 def coverage(store, calendar_directory=DEFAULT_DIRECTORY):
@@ -69,8 +127,8 @@ def coverage(store, calendar_directory=DEFAULT_DIRECTORY):
         update = {}
     except (OSError, ValueError, TypeError, KeyError):
         raise DataUnavailableError('Invalid Universe update diagnostic') from None
-    runtime = read_runtime_status(store.directory)
-    heartbeat = diagnostic(runtime)
+    index_only = manifest.get('scope') == 'cffex-index'
+    runtime, heartbeat, generation, reception, unavailable = read_reception(store.directory, index_only)
     alive = heartbeat['process_alive']
     hb = heartbeat.get('heartbeat') or {}
     snapshot = runtime[0] if runtime else {}
@@ -87,22 +145,11 @@ def coverage(store, calendar_directory=DEFAULT_DIRECTORY):
         statuses[item['id']] = item
     current = current and len(statuses) == hb.get('expected')
     now = datetime.now(ZoneInfo('Asia/Shanghai'))
-    index_only = manifest.get('scope') == 'cffex-index'
     today = cffex_listing_day(now, calendar_directory) if index_only else now.strftime('%Y%m%d')
     shfe_day = None if index_only else sessions(now, 'SHFE', 'AU', calendar_directory)['markets'][0]['trading_day']
     products = INDEX_PRODUCTS if index_only else PRODUCTS
-    generation, reception = reception_snapshot(store.directory, snapshot) if current else (None, None)
     as_of_us = snapshot.get('updated_us')
     window_start_us = as_of_us - RECEIVE_WINDOW_US if as_of_us else None
-
-    window_known = current and (not index_only or reception is not None)
-
-    def recently_received(code, instrument, target_day):
-        if not index_only:
-            return instrument['received'] > 0
-        evidence = (reception or {}).get(code)
-        return bool(evidence and evidence[0] == target_day and instrument['last_received_us'] == evidence[1]
-                    and window_start_us <= evidence[1] <= as_of_us)
 
     groups, details = [], []
     listing_complete = manifest.get('complete', False) and update.get('complete', True)
@@ -124,24 +171,38 @@ def coverage(store, calendar_directory=DEFAULT_DIRECTORY):
         all_targets.update(targets)
         discovered = set(entry.get('discovered_ids', []))
         active = {code: s for code, s in statuses.items() if match_id(code) and match_id(code)[1].upper() == product}
+        reception_facts = {
+            code: receive_fact(state, (reception or {}).get(code), target_day, window_start_us, as_of_us, unavailable)
+            if index_only else (state['received'] > 0, None, None)
+            for code, state in active.items()
+        } if current else {}
         months = sorted({r['month'] for r in rows} | {match_id(code)[2] for code in active}
                         | set(entry.get('missing_months', []))) or ['—']
         for month in months:
             expected_ids = {code for code, r in targets.items() if r['month'] == month}
             actual_ids = {code for code in active if match_id(code)[2] == month}
             selected = [active[code] for code in sorted(actual_ids)]
-            received_ids = {code for code in actual_ids if recently_received(code, active[code], target_day)}
+            facts = [reception_facts[code] for code in actual_ids] if current else []
+            subscribed_facts = [reception_facts[code][0] for code in actual_ids
+                                if current and active[code]['subscription'] == 'subscribed']
+            window_known = current and unavailable is None and (not index_only or target_day is not None)
+            reasons = {reason for _, _, reason in facts if reason}
+            if index_only and (unavailable or not target_day):
+                reasons.add(unavailable or 'target_day_unknown')
             row = dict(exchange=exchange, product=product, month=month, requested_day=target_day, discovered=len(discovered & expected_ids),
                 listed=len(expected_ids), target=len(actual_ids) if current else None,
                 subscribed=sum(s['subscription'] == 'subscribed' for s in selected) if current else None,
                 failed=sum(s['subscription'] == 'failed' for s in selected) if current else None,
                 pending=sum(s['subscription'] in ('pending', 'not_sent') for s in selected) if current else None,
-                received=len(received_ids) if window_known else None,
-                no_push=sum(active[code]['subscription'] == 'subscribed' for code in actual_ids - received_ids) if window_known else None,
+                received=sum(value is True for value, _, _ in facts)
+                if window_known and all(value is not None for value, _, _ in facts) else None,
+                no_push=subscribed_facts.count(False) if window_known and None not in subscribed_facts else None,
+                reception_unknown=sum(value is None for value, _, _ in facts) if current and index_only else None,
+                reception_reasons=sorted(reasons),
                 completeness=entry.get('completeness'), chain=entry.get('months', {}).get(month),
                 source=entry.get('source'), data_date=entry.get('data_date'), verified=fresh_listing,
                 stale=entry.get('stale', True) or target_day is None or declared_day != target_day,
-                error=entry.get('error', '尚未发现合约'),
+                error=entry.get('error', '尚未发现合约'), expiry_unknown=entry.get('expiry_unknown', 0), expiry_reason=entry.get('expiry_reason'),
                 missing_targets=sorted(expected_ids - actual_ids) if current else None,
                 extra_targets=sorted(actual_ids - expected_ids) if current else None,
                 extra_subscribed=sorted(code for code in actual_ids - expected_ids
@@ -149,12 +210,13 @@ def coverage(store, calendar_directory=DEFAULT_DIRECTORY):
             groups.append(row)
         for code in sorted(set(targets) | set(active)):
             state = active.get(code) if current else None
+            received, raw_day, reason = reception_facts.get(code, (None, None, unavailable))
             details.append(dict(id=code, exchange=exchange, product=product, month=match_id(code)[2],
                 subscription=state['subscription'] if state else 'unknown',
                 error_id=state['error_id'] if state else None,
                 received=state['received'] if state else None,
                 last_received_us=state.get('last_received_us') if state else None,
-                received_in_window=recently_received(code, state, target_day) if state and window_known else None))
+                received_in_window=received, last_tick_trading_day=raw_day, reception_reason=reason))
     return dict(schema_version=1, updated_us=manifest.get('updated_us'), requested_day=manifest.get('requested_day'),
         collector_current=current, run_id=snapshot.get('run_id'), listing_complete=bool(listing_complete),
         scope=manifest.get('scope', 'legacy'), generation=manifest.get('generation'),

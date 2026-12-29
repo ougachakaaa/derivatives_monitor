@@ -110,23 +110,26 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
     const auto publish = [&](ProcessState state) {
         const auto snapshot = session->Snapshot();
         const auto write_started = std::chrono::steady_clock::now();
-        runtime_status.Publish(snapshot, store, state);
+        const auto published_us = runtime_status.Publish(snapshot, store, state);
         if (config.instruments.size() >= 100)
             ctp::Log("event=runtime_write run_id=", store.RunId(), " write_us=",
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - write_started).count());
-        const auto pending = config.data_directory / ".collector-coverage.tmp";
-        std::ofstream output(pending, std::ios::trunc);
-        output << store.RunId() << '\t' << generation << '\t' << NowUs() << '\n';
-        for (const auto& item : snapshot.aggregation.instruments) {
-            if (item.second.last_tick_received_us)
-                output << item.first << '\t' << item.second.last_tick_trading_day << '\t'
-                       << item.second.last_tick_received_us << '\n';
+        if (published_us) {
+            const auto pending = config.data_directory / ".collector-coverage.tmp";
+            std::ofstream output(pending, std::ios::trunc);
+            output << "v2\t" << store.RunId() << '\t' << *published_us << '\t' << generation << '\n';
+            for (const auto& [code, facts] : snapshot.aggregation.instruments) {
+                if (facts.last_tick_received_us)
+                    output << code << '\t' << facts.last_tick_trading_day << '\t'
+                           << facts.last_tick_received_us << '\n';
+            }
+            output.close();
+            std::error_code error;
+            if (output) std::filesystem::rename(pending, config.data_directory / ".collector-coverage.tsv", error);
+            if (!output || error) ctp::Log("event=coverage_write_failed run_id=", store.RunId(),
+                                           " heartbeat_us=", *published_us);
         }
-        output.close();
-        std::error_code error;
-        if (output) std::filesystem::rename(pending, config.data_directory / ".collector-coverage.tsv", error);
-        if (!output || error) ctp::Log("event=coverage_write_failed run_id=", store.RunId());
         aggregator.PruneRuntimeIntervalsBefore(runtime_status.CurrentIntervalStartUs());
         store.PruneRuntimeIntervalsBefore(runtime_status.CurrentIntervalStartUs());
     };

@@ -210,8 +210,15 @@ def cffex_month_expiry(day, directory=DEFAULT_DIRECTORY):
         calendar = Calendar(Path(directory) / f'{target.year}.json')
         if not calendar.start <= third_friday <= calendar.end:
             return None
-        return next((record['trading_day'] for record in calendar.data['exchanges']['CFFEX']['days']
-                     if record['trading_day'] >= third_friday.strftime('%Y%m%d')), None)
+        days = calendar.data['exchanges']['CFFEX']['days']
+        reference = third_friday.strftime('%Y%m%d')
+        expiry = next((record['trading_day'] for record in days if record['trading_day'] >= reference), None)
+        if expiry or calendar.end != date(target.year, 12, 31):
+            return expiry
+        following = Calendar(Path(directory) / f'{target.year + 1}.json')
+        if following.start != calendar.end + timedelta(days=1):
+            return None
+        return following.data['exchanges']['CFFEX']['days'][0]['trading_day']
     except (CalendarError, KeyError):
         return None
 

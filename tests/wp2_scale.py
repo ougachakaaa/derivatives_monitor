@@ -12,8 +12,9 @@ import statistics
 import subprocess
 import tempfile
 import time
+from urllib.request import urlopen
 
-from collector.scripts.universe import atomic_json, contract, publish
+from collector.scripts.universe import atomic_json, contract, merge, publish
 from data_provider.market_calendar import cffex_listing_day
 
 
@@ -21,8 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVICES = ('collector', 'query', 'dashboard', 'universe')
 
 
-def command(*args, env=None):
-    return subprocess.check_output(args, env=env, cwd=ROOT, text=True)
+def command(*args, env=None, stdin=None):
+    return subprocess.check_output(args, env=env, cwd=ROOT, text=True, input=stdin)
 
 
 def port():
@@ -90,6 +91,8 @@ def run(size, sdk, work):
     (work / 'config.ini').chmod(0o600)
     day = cffex_listing_day()
     codes = [f'MO2701-{side}-{3000 + strike}' for strike in range(size // 2) for side in ('C', 'P')]
+    if size == 100:
+        codes[-2:] = [f'MO2612-{side}-6000' for side in ('C', 'P')]
     original_generation = manifest(data, codes, day)
     project = f'dm-wp2-{work.parent.name.split("-")[-1]}-{size}'
     override = work / 'override.json'
@@ -102,9 +105,9 @@ def run(size, sdk, work):
     env = dict(os.environ, COLLECTOR_DIR=str(work), COLLECTOR_UID=str(os.getuid()),
                COLLECTOR_GID=str(os.getgid()), QUERY_PORT=port(), DASHBOARD_PORT=port())
 
-    def compose(*args):
+    def compose(*args, stdin=None):
         return command('docker', 'compose', '-p', project, '-f', str(ROOT / 'compose.yaml'),
-                       '-f', str(override), *args, env=env)
+                       '-f', str(override), *args, env=env, stdin=stdin)
 
     start = time.monotonic()
     samples = []
@@ -146,9 +149,23 @@ def run(size, sdk, work):
             assert same != original_generation
             time.sleep(2)
             assert snapshot(data)['run_id'] == initial['run_id']
-            manifest(data, codes[:-2], day)
-            changed = until(lambda: (row if (row := snapshot(data)).get('target_count') == size - 2 else None))
+            previous = json.loads((data / 'universe/current/manifest.json').read_text())
+            official = {'MO': dict(instruments=[contract(code, '20270115') for code in codes[:-2]],
+                                   verified=True, data_date='20261229', stale=False)}
+            reconciled = merge(previous, official, {}, '20261229', index_only=True)
+            assert reconciled['products']['MO']['removed'] == 2
+            publish(data, reconciled)
+            changed = until(lambda: (row if (row := snapshot(data)).get('subscribed_count') == size - 2 else None))
             assert changed['run_id'] != initial['run_id']
+
+            def query_alignment():
+                with urlopen(f"http://127.0.0.1:{env['QUERY_PORT']}/api/coverage", timeout=5) as response:
+                    result = json.load(response)
+                return (result['run_id'] == changed['run_id'] and result['targets_match']
+                        and result['collector_generation'] == reconciled['generation']
+                        and {row['id'] for row in result['instruments']} == set(codes[:-2])
+                        and not any(row['month'] == '2612' for row in result['groups']))
+            until(query_alignment)
             compose('stop', '-t', '30', 'collector')
             manifest(data, codes, day)
             time.sleep(2)
@@ -156,9 +173,15 @@ def run(size, sdk, work):
             compose('up', '-d', '--no-build', 'collector')
             restored = until(lambda: (row if (row := snapshot(data)).get('target_count') == size else None))
             assert restored['run_id'] != changed['run_id']
-            lifecycle = 'same set retained Run, change rolled Run, stopped stayed stopped, startup loaded latest'
+            lifecycle = 'same set retained Run, expiry removed the pair and rolled Run, Query confirmed exact targets, stopped stayed stopped, startup loaded latest'
         log = compose('logs', '--no-color', '--no-log-prefix', 'collector')
         (work / 'collector.log').write_text(log)
+        reception = None
+        if size == 2000:
+            probe = (ROOT / 'tests/wp2_coverage_probe.py').read_text()
+            # Run within Query's Docker clock and read-only data mount.
+            reception = json.loads(compose('exec', '-T', 'query', 'python', '-', after['trading_day'],
+                                           str(size), stdin=probe))
         with closing(sqlite3.connect(day_file.as_uri() + '?mode=ro', uri=True)) as db:
             reasons = Counter(reason for (payload,) in db.execute(
                 'SELECT partial_reasons FROM market_bars WHERE run_id=? AND is_partial=1 AND committed_us<=?',
@@ -178,7 +201,7 @@ def run(size, sdk, work):
                       partial_reasons=reasons, bars=after['bars_written'], sample_count=len(samples),
                       market_bytes=market_bytes, wal_bytes=wal_bytes,
                       runtime_bytes=size_bytes(data / 'collector-runtime.sqlite'),
-                      collector_log_bytes=len(log.encode()), lifecycle=lifecycle,
+                      collector_log_bytes=len(log.encode()), lifecycle=lifecycle, reception=reception,
                       last_heartbeat_us=after['heartbeat_us'], reconnects=after['disconnections'],
                       peak_sampled_wal_bytes=max(wal_samples),
                       distinct_sampled_heartbeats=len(set(heartbeat_samples) - {0}))

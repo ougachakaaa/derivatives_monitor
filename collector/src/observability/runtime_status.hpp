@@ -3,6 +3,7 @@
 #include "ingestion/session.hpp"
 #include "persistence/sqlite_store.hpp"
 
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -16,8 +17,8 @@ public:
     explicit RuntimeStatusStore(const std::filesystem::path& directory)
         : path_(directory / "collector-runtime.sqlite") {}
     bool StartRun(const DailyBarStore& market);
-    bool Publish(const RuntimeSnapshot& snapshot, const DailyBarStore& market,
-                 ProcessState state, std::int64_t heartbeat_us = NowUs());
+    std::optional<std::int64_t> Publish(const RuntimeSnapshot& snapshot, const DailyBarStore& market,
+                                        ProcessState state, std::int64_t observed_us = NowUs());
     std::int64_t CurrentIntervalStartUs() const { return current_interval_start_us_; }
 private:
     struct HistoryRow {
@@ -35,6 +36,7 @@ private:
     bool started_ = false;
     ProcessState last_active_state_ = ProcessState::Starting;
     std::int64_t current_interval_start_us_ = 0, last_wall_us_ = 0;
+    std::int64_t last_publication_us_ = 0;
     std::vector<HistoryRow> pending_;
     std::set<std::int64_t> used_intervals_;
 };

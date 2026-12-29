@@ -9,6 +9,7 @@ import contextlib
 import argparse
 from datetime import datetime, timedelta
 import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -26,7 +27,8 @@ from zoneinfo import ZoneInfo
 # Reference calendar is a pure stdlib Data Provider module; this helper does not start Query.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from data_provider.market_calendar import (CFFEX_PRODUCTS, INDEX_OPTIONS, INDEX_PRODUCTS,
-                                         SHFE_PRODUCTS, cffex_listing_day, cffex_month_expiry, sessions)
+                                         SHFE_PRODUCTS, DEFAULT_DIRECTORY, cffex_listing_day,
+                                         cffex_month_expiry, sessions)
 
 ZONE = ZoneInfo('Asia/Shanghai')
 PRODUCTS = CFFEX_PRODUCTS + SHFE_PRODUCTS
@@ -100,7 +102,9 @@ def parse_cffex(raw, requested_day, scope=CFFEX_PRODUCTS, diagnostics=None):
             if row['product'] != product or row['month'] != value('INSTRUMENT_MONTH'):
                 raise ValueError('product/month mismatch')
             if scope == INDEX_PRODUCTS and expiry[2:6] != row['month']:
-                raise ValueError('expiry/month mismatch')
+                contract_month = month_anchor(row['month'], requested_day)
+                if not contract_month or cffex_month_expiry(contract_month) != expiry:
+                    raise ValueError('expiry/month mismatch')
             row['listed_on'] = listed
             if row['id'] in seen and (scope == INDEX_PRODUCTS or seen[row['id']] != row):
                 raise ValueError('duplicate contract' if seen[row['id']] == row else 'conflicting contract metadata')
@@ -313,18 +317,39 @@ def discover(fetch, requested_day, shfe_day=True, *, index_only=False):
     return found, failures
 
 
+def month_anchor(month, target_day):
+    if not target_day:
+        return None
+    target_year = day(target_day).year
+    offset = (int(month[:2]) - target_year) % 100
+    if offset == 50:
+        return None
+    year = target_year + (offset if offset < 50 else offset - 100)
+    return f'{year:04d}{month[2:]}01' if 1 <= year <= 9999 else None
+
+
+def expiry_evidence(row, target_day, reference_expiry=cffex_month_expiry):
+    if expiry := row.get('expiry'):
+        return dict(row, effective_expiry=expiry, expiry_source='official', expiry_reason=None)
+    anchor = month_anchor(row['month'], target_day)
+    expiry = reference_expiry(anchor) if anchor else None
+    return dict(row, effective_expiry=expiry, expiry_source='calendar' if expiry else 'unknown',
+                expiry_reason=None if expiry else 'reference_expiry_unavailable')
+
+
 def still_valid(row, target_day):
     if not target_day:
         return True
-    if row.get('expiry'):
-        return row['expiry'] >= target_day
-    return row['month'] >= target_day[2:6]
+    if 'effective_expiry' not in row:
+        row = expiry_evidence(row, target_day)
+    expiry = row['effective_expiry']
+    return expiry is None or expiry >= target_day
 
 
-def index_months(requested_day, option, expiry):
+def index_months(requested_day, option, *, expired):
     current = day(requested_day)
     first = current.year * 12 + current.month - 1
-    if expiry and expiry < requested_day:
+    if expired:
         first += 1
     serials = list(range(first, first + (3 if option else 2)))
     serial = serials[-1] + 1
@@ -348,7 +373,12 @@ def chain_counts(rows):
     return months
 
 
-def merge(previous, found, failures, requested_day, dates=None, *, index_only=False):
+def merge(previous, found, failures, requested_day, dates=None, *, index_only=False,
+          calendar_directory=DEFAULT_DIRECTORY):
+    @lru_cache(maxsize=None)
+    def reference_expiry(anchor):
+        return cffex_month_expiry(anchor, calendar_directory)
+
     dates = dates or dict(CFFEX=requested_day, SHFE=requested_day)
     result = {}
     for product in (INDEX_PRODUCTS if index_only else PRODUCTS):
@@ -357,20 +387,28 @@ def merge(previous, found, failures, requested_day, dates=None, *, index_only=Fa
         old = previous.get('products', {}).get(product, {})
         candidate = found.get(product)
         old_rows = {r['id']: r for r in old.get('instruments', [])}
+        if index_only:
+            old_rows = {code: expiry_evidence(row, target_day, reference_expiry)
+                        for code, row in old_rows.items()}
         observed = set()
+        current_official = []
         retained = []
+        recent = target_day[2:6] if index_only and target_day else None
         if candidate:
             candidate = dict(candidate)
-            rows = {r['id']: r for r in candidate['instruments'] if not index_only or still_valid(r, target_day)}
-            observed = set(rows)
+            rows = {r['id']: r for r in candidate['instruments']}
             for code, row in rows.items():
                 if not row.get('expiry') and old_rows.get(code, {}).get('expiry'):
                     row = rows[code] = dict(row, expiry=old_rows[code]['expiry'])
+            candidate_ids = set(rows)
             if index_only:
+                current_official = [row['expiry'] for row in rows.values()
+                                    if row['month'] == recent and row.get('expiry')]
+                rows = {code: expiry_evidence(row, target_day, reference_expiry) for code, row in rows.items()}
                 rows = {code: row for code, row in rows.items() if still_valid(row, target_day)}
-                observed = set(rows)
+            observed = set(rows)
             # Do not silently delete still-live contracts after truncated source responses.
-            retained = [r for r in old.get('instruments', []) if r['id'] not in rows
+            retained = [r for r in old_rows.values() if r['id'] not in candidate_ids
                 and (still_valid(r, target_day) if index_only else
                      not target_day or not r.get('expiry') or r['expiry'] >= target_day)]
             if retained:
@@ -390,13 +428,22 @@ def merge(previous, found, failures, requested_day, dates=None, *, index_only=Fa
             entry = result[product]
             active = {row['id'] for row in entry['instruments']}
             month_counts = chain_counts(entry['instruments'])
-            recent = target_day[2:6] if target_day else None
-            expires = max((row['expiry'] for row in old_rows.values()
-                           if row['month'] == recent and row.get('expiry')), default=None)
+            previous_official = [row['expiry'] for row in old_rows.values()
+                                 if row['month'] == recent and row.get('expiry')]
+            expires = max(current_official or previous_official, default=None)
             if target_day and expires is None:
-                expires = cffex_month_expiry(target_day)
-            missing_months = sorted(index_months(target_day, product in OPTIONS, expires) - {
-                row['month'] for row in entry['instruments'] if row['id'] in observed}) if target_day else []
+                expires = reference_expiry(target_day[:6] + '01')
+            observed_months = {row['month'] for row in entry['instruments'] if row['id'] in observed}
+            month_unknown = False
+            missing_months = []
+            if target_day:
+                expected = index_months(target_day, product in OPTIONS, expired=bool(expires and expires < target_day))
+                if expires is None:
+                    after_expiry = index_months(target_day, product in OPTIONS, expired=True)
+                    month_unknown = bool((expected ^ after_expiry) - observed_months)
+                    expected &= after_expiry
+                missing_months = sorted(expected - observed_months)
+            expiry_unknown = sum(row['expiry_source'] == 'unknown' for row in entry['instruments'])
             official = bool(candidate and candidate.get('verified') and candidate.get('data_date') == target_day)
             source_error = failures.get(product)
             state = 'unknown'
@@ -404,15 +451,20 @@ def merge(previous, found, failures, requested_day, dates=None, *, index_only=Fa
                 state = 'partial'
             if not observed:
                 state = 'retained' if active else 'unknown'
+            elif state != 'partial' and (expiry_unknown or month_unknown):
+                state = 'unknown'
             elif state != 'partial' and not official:
                 state = 'stale' if candidate.get('data_date') else 'unconfirmed'
             # Pairing and continuity detect omissions but do not prove a complete exchange chain.
             entry.update(verified=official, completeness=state, months=month_counts,
-                         stale=not official or bool(retained) or bool(missing_months) or bool(source_error),
+                         stale=not official or bool(retained or missing_months or source_error
+                                                    or expiry_unknown or month_unknown),
+                         expiry_unknown=expiry_unknown,
+                         expiry_reason='reference_expiry_unavailable' if expiry_unknown or month_unknown else None,
                          missing_months=missing_months, added=len(active - old_rows.keys()),
                          removed=len(old_rows.keys() - active), retained=len(retained),
                          anomalies=failures.get(f'{product}_anomalies', 0), source_error=source_error)
-            if state == 'unknown' and official:
+            if state == 'unknown' and official and not entry['expiry_reason']:
                 if product not in OPTIONS and len(month_counts) == 4 and all(
                         month['listed'] == 1 for month in month_counts.values()):
                     entry['completeness'] = 'complete'

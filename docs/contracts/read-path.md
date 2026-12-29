@@ -32,7 +32,7 @@ Dashboard 如何轮询、布局和清理显示状态由[页面契约](../../dash
 
 `heartbeat` 投影 current_status（去掉 singleton），另加运行诊断 `schema_version=1`；保留既有 wire 名 `expected=target_count`、`subscribed=subscribed_count`、`accepted=ticks_received`、`written=bars_written`、`last_received_us=last_tick_received_us`、`last_commit_us=last_market_commit_us`。未接收/未提交的时间保留 null，不造零时间；原生字段同时公开以区分合法接收与聚合 accepted。此 schema_version 是运行诊断版本，不是行情日库版本。
 
-`/api/coverage` 使用同一事务中的总体/逐合约事实。库缺失时明确没有当前 coverage；库损坏、不兼容或读取失败映射 503。逐合约累计 `received` 映射本 Run 的 `ticks_received`。正式范围以同 Run、原始 CTP 交易日和 30 秒窗口统计当前接收及无推送。订阅状态属于当前连接，覆盖结果另带清单代次、Collector 活动代次和目标一致性。
+`/api/coverage` 使用同一事务中的总体/逐合约事实。库缺失时明确没有当前 coverage；库损坏、不兼容或读取失败映射 503。逐合约累计 `received` 映射本 Run 的 `ticks_received`。正式范围按 [Coverage](../../data_provider/CONTRACT.md#coverage)核对同一次发布和原始 CTP 交易日。各组返回可空的窗口 `received`、`no_push`、`reception_unknown` 及 `reception_reasons`，逐合约附 `received_in_window`、`last_tick_trading_day` 和 `reception_reason`。订阅状态属于当前连接，覆盖结果另带清单代次、Collector 活动代次和目标一致性。
 
 完整 `health + reasons[]` 仍须由 Query 组合 Calendar 与 evaluator，唯一语义见 [Collector Health](collector-health.md)；这与当前运行诊断状态、Query 自身存活、目录可读性分别表达。evaluator 的 HTTP envelope 和接入缺口见 [Acceptance](../acceptance.md#collector-health-缺口)。
 

@@ -144,12 +144,16 @@ int main() {
         // A forward jump leaves unknown gaps; a backward jump may resume only with a newly observed full window.
         CHECK(runtime.Publish(snapshot, market, ProcessState::Running, first + 4 * kBarIntervalUs));
         CHECK(db.Scalar("SELECT count(*) FROM runtime_snapshots") == "2");
-        CHECK(runtime.Publish(snapshot, market, ProcessState::Running, first + 5 * kBarIntervalUs + 1));
+        const auto before_clock_step = first + 5 * kBarIntervalUs + 1;
+        CHECK(runtime.Publish(snapshot, market, ProcessState::Running, before_clock_step) == before_clock_step);
         CHECK(db.Scalar("SELECT count(*) FROM runtime_snapshots") == "3");
         CHECK(db.Scalar("SELECT max(interval_start_us) FROM runtime_snapshots") ==
               std::to_string(first + 4 * kBarIntervalUs));
-        CHECK(runtime.Publish(snapshot, market, ProcessState::Running, first + kBarIntervalUs + 10));
-        CHECK(runtime.Publish(snapshot, market, ProcessState::Running, first + 3 * kBarIntervalUs + 1));
+        CHECK(runtime.Publish(snapshot, market, ProcessState::Running, first + kBarIntervalUs + 10)
+              == before_clock_step + 1);
+        CHECK(runtime.Publish(snapshot, market, ProcessState::Running, first + 3 * kBarIntervalUs + 1)
+              == before_clock_step + 2);
+        CHECK(db.Scalar("SELECT heartbeat_us FROM current_status") == std::to_string(before_clock_step + 2));
         CHECK(db.Scalar("SELECT count(*) FROM runtime_snapshots") == "4");
         CHECK(db.Scalar("SELECT count(*) FROM runtime_snapshots WHERE interval_start_us=" +
                         std::to_string(first + 3 * kBarIntervalUs)) == "0");

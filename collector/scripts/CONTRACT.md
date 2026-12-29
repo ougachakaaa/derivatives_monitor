@@ -18,7 +18,7 @@
 - 只有已发布合约集变化、从 [Collector 运行库](../../docs/contracts/raw-boundary.md#collector-运行诊断协议)读取的目标订阅集与清单不一致，或已有订阅诊断无法解析时，才请求正常重启指定的活跃 Collector。工具不依据 Market Session 启动或停止 Collector，也不成为 C++ 运行时依赖。
 - 重启请求使用 systemd `try-restart`，由 manager 判断活跃状态；不先查询 active 再无条件 restart。人工停止意图与完整生命周期遵守 [Deployment](../../docs/contracts/deployment.md#native-heartbeat-recovery)。
 
-正式清单按产品报告来源日、代次、实际发现、保留和增减，以及月份和行权价 C/P 差异。官方当日来源与链条完整性是独立事实。C/P 配对、已审年历及月份规则可以发现缺口，期权链缺少独立总数时保留未知。无明确到期日的备用代码保留至合约月结束，已有官方到期元数据优先。官方成功和备用、部分缺失、保留及过期分别报告。
+正式清单按产品报告来源日、代次、实际发现、保留和增减，以及月份和行权价 C/P 差异。官方当日来源与链条完整性是独立事实。C/P 配对、已审年历及月份规则可以发现缺口，期权链缺少独立总数时保留未知。正式范围按优先级使用当前官方 `expiry`、同代码既有官方 `expiry`，再按[共享年历规则](../../docs/contracts/market-session.md#calendar-session-rules)推导。候选与旧代码均按目标交易日判断，到期日当天保留，目标交易日超过可确认到期日时剔除。`expiry` 保留官方值。`effective_expiry`、`expiry_source`（`official`、`calendar`、`unknown`）和 `expiry_reason` 表达本次判定依据。缺少确认依据时保留代码，产品标记 stale 并报告到期未知。显式 legacy 范围沿用原口径。官方成功和备用、部分缺失、保留及过期分别报告。
 
 ## 验收边界
 

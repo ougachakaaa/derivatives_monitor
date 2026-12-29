@@ -7,6 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
+from data_provider import contract_coverage as diagnostics
 from data_provider.contract_coverage import coverage
 from data_provider.errors import DataUnavailableError
 from data_provider.runtime_status import diagnostic
@@ -71,21 +72,125 @@ class CoverageTest(unittest.TestCase):
         (self.directory / 'collector-runtime.sqlite').unlink()
         self.assertFalse(self.get()['collector_current'])
 
-    def test_formal_scope_requires_matching_run_and_ctp_day_for_window_counts(self):
+    def formal_scope(self):
         manifest = json.loads((self.directory / 'universe/current/manifest.json').read_text())
         manifest.update(scope='cffex-index', generation='fixture-generation')
         self.write('universe/current/manifest.json', manifest)
+        calendar = patch.object(diagnostics, 'cffex_listing_day', return_value=self.today)
+        calendar.start()
+        self.addCleanup(calendar.stop)
+
+    def evidence(self, rows, *, run=None, stamp=None):
         path = self.directory / '.collector-coverage.tsv'
-        def window(run, day, received):
-            path.write_text(f'{run}\tfixture-generation\t{self.now}\nIF2609\t{day}\t{received}\n')
-            with patch('data_provider.contract_coverage.cffex_listing_day', return_value=self.today):
+        pending = path.with_suffix('.tmp')
+        pending.write_text(f'v2\t{run or self.hb["run_id"]}\t{stamp or self.hb["updated_us"]}\tfixture-generation\n'
+                           + ''.join(f'{code}\t{day}\t{last}\n' for code, day, last in rows))
+        pending.replace(path)
+
+    def test_formal_scope_requires_matching_run_and_ctp_day_for_window_counts(self):
+        self.formal_scope()
+
+        def report():
+            result = self.get()
+            self.assertEqual({row['product'] for row in result['groups']},
+                             {'IF', 'IH', 'IC', 'IM', 'IO', 'HO', 'MO'})
+            group = next(row for row in result['groups'] if row['product'] == 'IF')
+            instrument = next(row for row in result['instruments'] if row['product'] == 'IF')
+            return group, instrument
+
+        self.evidence([('IF2609', self.today, self.now)], run='b' * 32)
+        group, instrument = report()
+        self.assertIsNone(group['received'])
+        self.assertIsNone(group['no_push'])
+        self.assertEqual(instrument['reception_reason'], 'reception_run_mismatch')
+        self.evidence([('IF2609', '20000103', self.now)])
+        group, instrument = report()
+        self.assertIsNone(group['received'])
+        self.assertIsNone(group['no_push'])
+        self.assertEqual((instrument['last_tick_trading_day'], instrument['reception_reason']),
+                         ('20000103', 'other_trading_day'))
+        old = self.now - 31_000_000
+        self.evidence([('IF2609', self.today, old)])
+        self.assertEqual(report()[1]['reception_reason'], 'reception_timestamp_mismatch')
+        write_runtime(self.directory, self.hb, [dict(self.items[0], last_received_us=old), *self.items[1:]])
+        group, _ = report()
+        self.assertEqual((group['received'], group['no_push']), (0, 1))
+        write_runtime(self.directory, self.hb, self.items)
+        self.evidence([('IF2609', self.today, self.now)])
+        group, _ = report()
+        self.assertEqual((group['received'], group['no_push']), (1, 0))
+        quiet = next(g for g in self.get()['groups'] if g['product'] == 'IO')
+        self.assertEqual((quiet['received'], quiet['no_push']), (0, 1))
+        with patch.object(diagnostics, 'cffex_listing_day', return_value=None):
+            group, instrument = report()
+        self.assertIsNone(group['received'])
+        self.assertIsNone(group['no_push'])
+        self.assertEqual(instrument['reception_reason'], 'target_day_unknown')
+
+    def test_formal_partial_missing_malformed_and_old_runtime(self):
+        self.formal_scope()
+        items = [*self.items, dict(id='MO2701-C-3000', subscription='subscribed', error_id=0,
+                                  received=1, last_received_us=self.now),
+                 dict(id='MO2701-P-3000', subscription='subscribed', error_id=0,
+                      received=1, last_received_us=self.now)]
+        write_runtime(self.directory, self.hb, items)
+        def group(result):
+            return next(row for row in result['groups'] if row['month'] == '2701')
+        self.assertEqual(group(self.get())['reception_reasons'], ['missing_reception_evidence'])
+        self.evidence([('IF2609', self.today, self.now), ('MO2701-C-3000', self.today, self.now)])
+        result = self.get()
+        self.assertEqual(group(result)['reception_reasons'], ['missing_instrument_evidence'])
+        self.assertEqual(group(result)['reception_unknown'], 1)
+        self.assertIsNone(group(result)['no_push'])
+        self.assertIsNone(group(result)['received'])
+        self.assertTrue(next(row for row in result['instruments'] if row['id'] == 'MO2701-C-3000')['received_in_window'])
+        self.assertEqual(next(row for row in result['instruments'] if row['id'] == 'MO2701-P-3000')['received'], 1)
+        for rows in [[('IF2609', '20260230', self.now)], [('IF2609', self.today, self.now)] * 2,
+                     [('IF9901', self.today, self.now)]]:
+            self.evidence(rows)
+            self.assertEqual(group(self.get())['reception_reasons'], ['invalid_reception_evidence'])
+        self.evidence([])
+        self.now += 11_000_000
+        result = self.get()
+        self.assertFalse(result['collector_current'])
+        self.assertEqual(group(result)['reception_reasons'], ['runtime_stale'])
+        self.assertIsNone(group(result)['no_push'])
+
+    def test_cross_heartbeat_reconciles_or_reports_unknown_for_2000_active_contracts(self):
+        self.formal_scope()
+        codes = [f'MO2701-C-{strike}' for strike in range(3000, 5000)]
+        stamp = self.now - 2_300_000
+
+        def publish():
+            nonlocal stamp
+            stamp += 1_150_000
+            items = [dict(id=code, subscription='subscribed', error_id=0, received=1, last_received_us=stamp)
+                     for code in codes]
+            self.hb['updated_us'] = stamp
+            write_runtime(self.directory, self.hb, items)
+            self.evidence([(code, self.today, stamp) for code in codes])
+
+        def crossed_read(cross_again):
+            def read(*args):
+                if hook.call_count == 1 or cross_again:
+                    publish()
+                    self.now = stamp
+                return original(*args)
+            original = diagnostics.reception_snapshot
+            with patch.object(diagnostics, 'reception_snapshot', side_effect=read) as hook:
                 result = self.get()
-            self.assertEqual({row['product'] for row in result['groups']}, {'IF', 'IH', 'IC', 'IM', 'IO', 'HO', 'MO'})
-            return next(row for row in result['groups'] if row['product'] == 'IF')
-        self.assertIsNone(window('b' * 32, self.today, self.now)['received'])
-        self.assertEqual(window('a' * 32, '20000103', self.now)['received'], 0)
-        self.assertEqual(window('a' * 32, self.today, self.now - 31_000_000)['received'], 0)
-        self.assertEqual(window('a' * 32, self.today, self.now)['received'], 1)
+            self.assertEqual(hook.call_count, 2)
+            return next(row for row in result['groups'] if row['month'] == '2701')
+
+        publish()
+        normal = next(row for row in self.get()['groups'] if row['month'] == '2701')
+        self.assertEqual((normal['received'], normal['no_push']), (2000, 0))
+        reread = crossed_read(False)
+        self.assertEqual((reread['received'], reread['no_push']), (2000, 0))
+        unknown = crossed_read(True)
+        self.assertEqual((unknown['received'], unknown['no_push']), (None, None))
+        self.assertEqual(unknown['reception_unknown'], 2000)
+        self.assertEqual(unknown['reception_reasons'], ['reception_publication_mismatch'])
 
     def test_shfe_night_target_date_and_market_health_separation(self):
         now = datetime.fromisoformat('2026-09-07T23:00:00+08:00')

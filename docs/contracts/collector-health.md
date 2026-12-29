@@ -137,6 +137,6 @@ Wall-clock 一次向前跨越多个 interval 时，不补中间窗口，丢弃�
 
 ## 正式股指覆盖诊断
 
-覆盖诊断将当前 Runtime 快照与原子发布的 `.collector-coverage.tsv` 对齐。后者记录 Run、载入代次、采样时间，以及逐代码最近有效 callback 的原始 CTP 交易日和接收时间。读取时核对 Run、快照时间和逐代码时间，缺失或错配时保留未知。精确 Bar 提交由只读日库对账，参见 [Operations](../operations.md#清单刷新与行情对账)。
+覆盖诊断按[接收证据发布协议](raw-boundary.md#运行库与发布)和 [Coverage](../../data_provider/CONTRACT.md#coverage)核对 Runtime 与逐代码接收事实。精确 Bar 提交由只读日库对账，参见 [Operations](../operations.md#清单刷新与行情对账)。
 
 订阅重试在每个连接内限次退避。当前代次已提交代码的迟到成功可用于确认订阅，无法关联到重试的迟到错误不能撤销成功。断线后的新连接使用新的 MdApi/SPI 实例隔离旧回执。

@@ -79,7 +79,84 @@ class UniverseTest(unittest.TestCase):
         self.assertEqual(entry['discovered_count'], 2)
         self.assertEqual(entry['completeness'], 'partial')
         self.assertEqual(entry['months']['2609']['pairs'], 2)
-        self.assertFalse(u.still_valid(u.contract('MO2609-C-3000'), '20261001'))
+        row = u.expiry_evidence(u.contract('MO2609-C-3000'), '20261001')
+        self.assertFalse(u.still_valid(row, '20261001'))
+
+    def test_index_expiry_day_rollover_for_all_products_and_official_recovery(self):
+        # TEST DOUBLE: December fallback plus a complete set of official listing months.
+        def month_rows(product, month, expiry=None):
+            codes = [product + month] if product not in u.OPTIONS else [
+                f'{product}{month}-{side}-6000' for side in ('C', 'P')]
+            return [u.contract(code, expiry) for code in codes]
+
+        def source(rows, date=None):
+            return dict(instruments=rows, verified=bool(date), stale=False, data_date=date, error='')
+
+        fallback = {p: source(month_rows(p, '2612')) for p in u.INDEX_PRODUCTS}
+        first = u.merge({}, fallback, {}, '20261217', index_only=True)
+        same_day = u.merge(first, fallback, {}, '20261218', index_only=True)
+        old_only = u.merge(first, {}, {}, '20261221', index_only=True)
+        still_listed = u.merge(first, fallback, {}, '20261221', index_only=True)
+        official = {}
+        for product in u.INDEX_PRODUCTS:
+            with self.subTest(product=product):
+                december = same_day['products'][product]['instruments']
+                self.assertEqual(len(december), 2 if product in u.OPTIONS else 1)
+                self.assertTrue(all(row['expiry'] is None and row['expiry_source'] == 'calendar'
+                                    and row['effective_expiry'] == '20261218' for row in december))
+                self.assertEqual(old_only['products'][product]['instruments'], [])
+                self.assertEqual(still_listed['products'][product]['instruments'], [])
+                months = ['2701','2702','2703','2706']
+                if product in u.OPTIONS:
+                    months += ['2709','2712']
+                official[product] = source([row for month in months
+                                            for row in month_rows(product, month, '20' + month + '21')],
+                                           '20261229')
+
+        # Drive the option fallback through Sina parsing as well as the merge step.
+        def fetch(url):
+            if 'sina.com.cn' not in url:
+                raise OSError('TEST DOUBLE no official publication')
+            if 'optionsCffexDP' in url:
+                product = url.split('/')[-2]
+                return f'<li data-value="{product}2612">TEST DOUBLE</li>'.encode()
+            product = url.split('pinzhong=')[-1][:2]
+            return json.dumps({'result': {'status': {'code': 0}, 'data': {
+                'up': [[f'{product}2612C6000']], 'down': [[f'{product}2612P6000']]}}}).encode()
+
+        found, failures = u.discover(fetch, '20261217', index_only=True)
+        self.assertEqual({row['id'] for row in found['MO']['instruments']}, {'MO2612-C-6000', 'MO2612-P-6000'})
+        sina = u.merge({}, found, failures, '20261217', index_only=True)
+        for previous in (first, sina):
+            result = u.merge(previous, official, {}, '20261229', index_only=True)
+            mo = result['products']['MO']
+            self.assertEqual(sorted(mo['months']), ['2701','2702','2703','2706','2709','2712'])
+            self.assertEqual((mo['stale'], mo['completeness'], mo['removed']), (False, 'unknown', 2))
+            self.assertFalse(result['complete'])
+        january = u.merge(first, {}, {}, '20270104', index_only=True)
+        self.assertFalse(any(entry['instruments'] for entry in january['products'].values()))
+
+    def test_index_official_expiry_precedes_reference_and_missing_calendar_retains(self):
+        # TEST DOUBLE: explicit metadata from an earlier official list overrides inferred expiry.
+        official = u.contract('IF2612', '20261222')
+        fallback = u.contract('IF2612')
+        previous = {'products': {'IF': {'instruments': [official]}}}
+        found = {'IF': {'instruments': [fallback]}}
+        kept = u.merge(previous, found, {}, '20261222', index_only=True)['products']['IF']['instruments']
+        self.assertEqual([(row['expiry_source'], row['effective_expiry']) for row in kept],
+                         [('official', '20261222')])
+        self.assertEqual(u.merge(previous, found, {}, '20261223', index_only=True)['products']['IF']['instruments'], [])
+        corrected = {'IF': {'instruments': [u.contract('IF2612', '20261218')]}}
+        entry = u.merge(previous, corrected, {}, '20261221', index_only=True)['products']['IF']
+        self.assertEqual(entry['instruments'], [])
+        with tempfile.TemporaryDirectory() as missing:
+            manifest = u.merge({}, found, {}, '20270104', index_only=True, calendar_directory=missing)
+            entry = manifest['products']['IF']
+            self.assertTrue(entry['stale'])
+            self.assertEqual(entry['expiry_unknown'], 1)
+            self.assertEqual(entry['instruments'][0]['expiry_source'], 'unknown')
+            self.assertEqual(entry['expiry_reason'], 'reference_expiry_unavailable')
+            self.assertEqual(entry['instruments'][0]['id'], 'IF2612')
 
     def test_sina_exact_codes_and_selector(self):
         months = u.parse_expiries(b'<li data-value="io2609">x</li><li data-value="io2612">y</li>', 'IO')

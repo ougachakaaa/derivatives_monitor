@@ -73,6 +73,8 @@
 - 运行期间 publication 打开或写入失败记录 `status_write_failed`，事务回滚，保留 immutable pending snapshots，继续 Market collection，在下一 publication 重试；不得单独推进磁盘 heartbeat。完整窗口在主循环封存后即成为不可变 pending fact，重试不得重算其状态、计数或 observed_us。进程在持久化前崩溃会使这些窗口永久缺失，restart 不补造。
 - 正常 stop 或可捕获 failure 最后尝试一次 Runtime transaction：追加完整 pending snapshots、替换当前两表为终止事实，并更新本 run 的 ended_us / terminal_state。current_status 为 stopped/failed，SDK 释放后的 session/订阅按下文清除。事务失败记录日志、保留最后成功事实，终止字段可保持 NULL；不等待当前未完成 Runtime 窗口结束。
 - Runtime 与 Market 日库独立提交，不建立跨文件事务或外键。Market commit 成功而对应 Runtime History 缺失是合法状态，不撤销、删除或修改 Market Bar，也不补造 Runtime Snapshot。日库 runs 继续仅为本库 provenance 投影。
+- Coverage 接收证据由 `.collector-coverage.tsv` 随 Current Runtime Facts 发布。Run 内每次 publication 分配严格递增的同一个 UTC 微秒 heartbeat 给事务和文件。文件 v2 表头顺序为 `v2`、`run_id`、`heartbeat_us`、Collector 启动载入的 Universe generation（可空），用 TAB 分隔。发生墙钟回拨时 publication 身份仍不可重用，Runtime 历史观察继续使用实测墙钟。每个收到有效行情的代码最多一行，列为精确代码、最后有效 callback 的原始 CTP TradingDay、该 callback 的 UTC 微秒接收时间。无有效 callback 的代码只有 Runtime 零计数，不占文件行。
+- Runtime 事务成功后才写同目录临时文件并原子替换 TSV。任一步失败保留最后成功的文件或 Runtime 事实，读取端按版本、Run 和精确 heartbeat 对账。启动初始事实可以先于首份 TSV 存在。证据解释和未知语义见 [Coverage](../../data_provider/CONTRACT.md#coverage)。
 - 不再生成或消费 `.collector-status.json`、`.collector-coverage.json`；遗留现场文件不删除、不回退读取。
 
 ### Runs schema

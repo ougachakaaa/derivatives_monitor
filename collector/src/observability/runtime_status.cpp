@@ -1,5 +1,6 @@
 #include "observability/runtime_status.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace collector {
@@ -188,6 +189,7 @@ bool RuntimeStatusStore::StartRun(const DailyBarStore& market) {
         started_ = true;
         current_interval_start_us_ = CeilingBoundary(market.StartedUs());
         last_wall_us_ = market.StartedUs();
+        last_publication_us_ = market.StartedUs() - 1;
         return true;
     } catch (const std::exception& error) {
         if (db) { sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); sqlite3_close(db); }
@@ -237,13 +239,15 @@ void RuntimeStatusStore::Observe(const RuntimeSnapshot& snapshot, const DailyBar
     current_interval_start_us_ += kBarIntervalUs;
 }
 
-bool RuntimeStatusStore::Publish(const RuntimeSnapshot& snapshot, const DailyBarStore& market,
-                                ProcessState state, std::int64_t heartbeat_us) {
+std::optional<std::int64_t> RuntimeStatusStore::Publish(
+    const RuntimeSnapshot& snapshot, const DailyBarStore& market, ProcessState state, std::int64_t observed_us) {
     if (!started_) {
         ctp::Log("event=status_write_failed run_id=", market.RunId(), " message=\"run not created\"");
-        return false;
+        return std::nullopt;
     }
-    Observe(snapshot, market, state, heartbeat_us);
+    Observe(snapshot, market, state, observed_us);
+    // A clock step cannot reuse a committed publication identity. History still observes wall time.
+    const auto heartbeat_us = std::max(observed_us, last_publication_us_ + 1);
     sqlite3* db = nullptr;
     try {
         db = Open(path_);
@@ -298,17 +302,18 @@ bool RuntimeStatusStore::Publish(const RuntimeSnapshot& snapshot, const DailyBar
         }
         if (!active) {
             Statement finish(db, "UPDATE runs SET ended_us=?,terminal_state=? WHERE run_id=? AND ended_us IS NULL");
-            finish.Number(1, heartbeat_us); finish.Text(2, ProcessStateName(state)); finish.Text(3, market.RunId()); finish.Run();
+            finish.Number(1, observed_us); finish.Text(2, ProcessStateName(state)); finish.Text(3, market.RunId()); finish.Run();
             if (sqlite3_changes(db) != 1) throw std::runtime_error("run termination identity mismatch");
         }
         Exec(db, "COMMIT");
         sqlite3_close(db);
         pending_.clear();
-        return true;
+        last_publication_us_ = heartbeat_us;
+        return heartbeat_us;
     } catch (const std::exception& error) {
         if (db) { sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr); sqlite3_close(db); }
         ctp::Log("event=status_write_failed run_id=", market.RunId(), " message=\"", error.what(), "\"");
-        return false;
+        return std::nullopt;
     }
 }
 } // namespace collector

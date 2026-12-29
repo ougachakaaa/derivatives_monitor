@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from data_provider.market_calendar import Calendar, CalendarError, DEFAULT_DIRECTORY, PRODUCTS, sessions
+from data_provider.market_calendar import Calendar, CalendarError, DEFAULT_DIRECTORY, PRODUCTS, cffex_month_expiry, sessions
 
 
 class CalendarTest(unittest.TestCase):
@@ -25,6 +25,27 @@ class CalendarTest(unittest.TestCase):
         self.assertEqual(market('2027-02-08T10:00:00+08:00')['trading_day'], '20270215')
         self.assertEqual(market('2027-05-08T10:00:00+08:00')['session_state'], 'CLOSED')
         self.assertEqual(market('2027-01-04T10:00:00+08:00', 'SHFE', 'AU')['session_state'], 'UNKNOWN')
+
+    def test_expiry_deferral_requires_contiguous_reviewed_coverage(self):
+        self.assertEqual(cffex_month_expiry('20261201'), '20261218')
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            calendar = json.loads((DEFAULT_DIRECTORY / '2026.json').read_text())
+            calendar['version'] = 'TEST DOUBLE extended closure'
+            days = calendar['exchanges']['CFFEX']['days']
+            file = directory / '2026.json'
+            calendar['exchanges']['CFFEX']['days'] = [row for row in days if row['trading_day'] != '20261218']
+            file.write_text(json.dumps(calendar))
+            self.assertEqual(cffex_month_expiry('20261201', directory), '20261221')
+            calendar['exchanges']['CFFEX']['days'] = [row for row in days if row['trading_day'] < '20261218']
+            file.write_text(json.dumps(calendar))
+            self.assertIsNone(cffex_month_expiry('20261201', directory))
+            following = json.loads((DEFAULT_DIRECTORY / '2027.json').read_text())
+            (directory / '2027.json').write_text(json.dumps(following))
+            self.assertEqual(cffex_month_expiry('20261201', directory), '20270104')
+            following['valid_from'] = '20270104'
+            (directory / '2027.json').write_text(json.dumps(following))
+            self.assertIsNone(cffex_month_expiry('20261201', directory))
 
     def test_metal_day_boundaries(self):
         for stamp, state, phase in [('08:54:59','CLOSED',None),('08:55:00','OPEN','AUCTION'),

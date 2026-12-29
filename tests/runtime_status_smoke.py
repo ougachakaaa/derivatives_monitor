@@ -44,6 +44,10 @@ def main():
         old_coverage = data / '.collector-coverage.json'
         old_coverage.write_text('TEST DOUBLE - invalid old coverage')
         runtime = data / 'collector-runtime.sqlite'
+        reception = data / '.collector-coverage.tsv'
+        def reception_identity():
+            with reception.open(encoding='ascii') as stream:
+                return stream.readline().split('\t')[:3]
         def current():
             snapshot = read_runtime_status(data)
             return snapshot[0] if snapshot else None
@@ -73,6 +77,25 @@ def main():
                 assert response['heartbeat']['accepted'] == response['heartbeat']['ticks_received']
                 assert client.get('/api/coverage').json()['collector_current']
                 check_cli(True)
+                wait(lambda: reception_identity() == ['v2', run_id, str(current()['heartbeat_us'])])
+                # Fail the sidecar independently. Runtime keeps advancing, then the next good
+                # publication swaps the old file once the isolated obstruction is removed.
+                pending = data / '.collector-coverage.tmp'
+                def obstruct_sidecar():
+                    try:
+                        pending.mkdir()
+                    except FileExistsError:
+                        return False
+                    return True
+                wait(obstruct_sidecar)
+                held = reception_identity()
+                before_sidecar_failure = current()['heartbeat_us']
+                wait(lambda: current()['heartbeat_us'] > before_sidecar_failure
+                     and 'coverage_write_failed' in (work / 'collector.log').read_text())
+                assert reception_identity() == held
+                pending.rmdir()
+                wait(lambda: reception_identity()[2] != held[2]
+                     and reception_identity() == ['v2', run_id, str(current()['heartbeat_us'])])
                 # user_version is not a Runtime protocol version; the complete DDL is authoritative.
                 before_version_change = current()['heartbeat_us']
                 schema('PRAGMA user_version=99')
@@ -81,10 +104,13 @@ def main():
                 # An incompatible diagnostic DB cannot stop Market persistence or advance heartbeat.
                 schema('CREATE TABLE incompatible_runtime_schema(value INTEGER)')
                 frozen = sql(runtime, 'SELECT heartbeat_us FROM current_status')
+                wait(lambda: 'status_write_failed' in (work / 'collector.log').read_text())
+                held = reception_identity()
                 before = sql(data / '20260908.sqlite', 'SELECT count(*) FROM market_bars')
                 wait(lambda: sql(data / '20260908.sqlite', 'SELECT count(*) FROM market_bars') > before)
                 assert child.poll() is None
                 assert sql(runtime, 'SELECT heartbeat_us FROM current_status') == frozen
+                assert reception_identity() == held
                 assert client.get('/api/health').json()['collector']['status'] == 'unknown'
                 assert client.get('/api/coverage').status_code == 503
                 check_cli(False)
