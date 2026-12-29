@@ -104,7 +104,7 @@ def packaging_policy_errors(root=ROOT):
     errors = []
     if (root / '.dockerignore').exists():
         errors.append('Root .dockerignore must not own formal image boundaries')
-    for service in ('collector', 'query', 'dashboard'):
+    for service in ('collector', 'query', 'dashboard', 'collector/scripts'):
         policy = root / service / 'Dockerfile.dockerignore'
         if not policy.is_file():
             errors.append(f'{service}: missing Dockerfile.dockerignore')
@@ -118,8 +118,16 @@ def packaging_policy_errors(root=ROOT):
                 continue
             allowed = rule[1:].lstrip('/')
             roots = {service, 'data_provider', 'analytics'} if service == 'query' else {service}
-            if '..' in Path(allowed).parts or not any(
-                    allowed == root or allowed.startswith(root + '/') for root in roots):
+            relative = allowed.rstrip('/')
+            if service == 'collector/scripts':
+                permitted = relative in {
+                    'collector', 'collector/scripts', 'collector/scripts/Dockerfile',
+                    'collector/scripts/Dockerfile.dockerignore', 'collector/scripts/universe.py',
+                    'data_provider', 'data_provider/market_calendar.py', 'data_provider/calendars',
+                } or bool(re.fullmatch(r'data_provider/calendars/20[0-9]{2}\.json', relative))
+            else:
+                permitted = any(relative == prefix or relative.startswith(prefix + '/') for prefix in roots)
+            if '..' in Path(relative).parts or not permitted:
                 errors.append(f'{service}: Docker allow rule crosses owner boundary: {rule}')
             if 'experiments/' in allowed:
                 errors.append(f'{service}: Docker allow rule exposes experiments: {rule}')

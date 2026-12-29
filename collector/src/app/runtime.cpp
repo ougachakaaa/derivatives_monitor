@@ -8,8 +8,7 @@
 namespace collector {
 namespace {
 
-void Report(const CtpSession& session, const DailyBarStore& store) {
-    const auto snapshot = session.Snapshot();
+void Report(const RuntimeSnapshot& snapshot, const DailyBarStore& store, bool details) {
     const auto& status = snapshot.session;
     const auto& stats = snapshot.aggregation;
     const auto now = NowUs();
@@ -23,7 +22,7 @@ void Report(const CtpSession& session, const DailyBarStore& store) {
         const auto age = facts.last_tick_received_us ? (now - facts.last_tick_received_us) / 1'000'000 : -1;
         receiving += age >= 0 && age < 30;
         const auto stored = store.InstrumentStats().find(item.first);
-        ctp::Log("utc_us=", now, " event=instrument_status run_id=", store.RunId(),
+        if (details) ctp::Log("utc_us=", now, " event=instrument_status run_id=", store.RunId(),
             " instrument=", item.first, " subscription=", SubscriptionName(value.subscription),
             " error_id=", value.error_id, " callbacks_accepted=", facts.callbacks_accepted,
             " ticks_received=", facts.ticks_received, " last_tick_received_us=", facts.last_tick_received_us, " age_seconds=", age,
@@ -45,7 +44,9 @@ void Report(const CtpSession& session, const DailyBarStore& store) {
 
 } // namespace
 
-int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, ApiPtr api) {
+int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, ApiPtr api,
+                 const std::function<bool()>& reload, const std::string& generation) {
+    const bool injected = static_cast<bool>(api);
     const std::string source = api ? "TEST DOUBLE - injected API" : std::string("CTP ") + CThostFtdcMdApi::GetApiVersion();
     DailyBarStore store(config.data_directory, config.instruments, source);
     AlignedBarAggregator aggregator(config.instruments);
@@ -55,37 +56,50 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
     if (!runtime_status.StartRun(store))
         throw std::runtime_error("failed to create Collector runtime run");
     runtime_status.Publish(initial, store, ProcessState::Starting);
-    try {
-        std::filesystem::create_directories(config.flow_path);
-        std::string flow_path = config.flow_path.string();
-        if (flow_path.back() != '/') flow_path += '/';
+    std::unique_ptr<CtpSession> session;
+    std::string front = config.front;
+    std::string flow_path;
+    const auto create = [&](std::uint64_t connections, std::uint64_t disconnections) {
         if (!api) api.reset(CThostFtdcMdApi::CreateFtdcMdApi(flow_path.c_str(), false, false, true));
         if (!api) throw std::runtime_error("CreateFtdcMdApi returned null");
+        session = std::make_unique<CtpSession>(*api, config, aggregator, store.RunId(),
+                                               !injected, connections, disconnections);
+    };
+    try {
+        std::filesystem::create_directories(config.flow_path);
+        flow_path = config.flow_path.string();
+        if (flow_path.back() != '/') flow_path += '/';
+        create(0, 0);
     } catch (...) {
         runtime_status.Publish(initial, store, ProcessState::Failed);
         throw;
     }
-    CtpSession session(*api, config, aggregator, store.RunId());
-    std::string front = config.front;
     const auto started_ms = SteadyMs();
     ctp::Log("utc_us=", NowUs(), " event=start run_id=", store.RunId(),
         " source=\"", source, "\" sqlite_version=", sqlite3_libversion(),
-        " front=", front, " data_directory=", config.data_directory.string(),
+        " generation=", generation, " data_directory=", config.data_directory.string(),
         " bar_interval_us=", kBarIntervalUs, " close_grace_us=", kCloseGraceUs);
     const auto release = [&] {
         if (api) {
             api->RegisterSpi(nullptr);
             api.reset();
-            session.Released();
+            if (session) session->Released();
         }
+    };
+    const auto connect = [&] {
+        api->RegisterSpi(session.get());
+        api->RegisterFront(front.data());
+        api->Init();
     };
     const auto flush = [&] {
         const auto bars = aggregator.CloseEligible(NowUs());
         if (bars.empty()) return;
         try {
+            const auto write_started = std::chrono::steady_clock::now();
             const auto inserted = store.Write(bars);
             ctp::Log("utc_us=", NowUs(), " event=bar_commit run_id=", store.RunId(),
-                " rows=", inserted, " bars_written=", store.BarsWritten(),
+                " rows=", inserted, " write_us=", std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - write_started).count(), " bars_written=", store.BarsWritten(),
                 " partial_bars=", store.PartialBars(), " last_commit_us=", store.LastCommitUs());
         } catch (const std::exception& error) {
             ctp::Log("utc_us=", NowUs(), " event=persistence_failed run_id=", store.RunId(),
@@ -94,29 +108,60 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
         }
     };
     const auto publish = [&](ProcessState state) {
-        runtime_status.Publish(session.Snapshot(), store, state);
+        const auto snapshot = session->Snapshot();
+        const auto write_started = std::chrono::steady_clock::now();
+        runtime_status.Publish(snapshot, store, state);
+        if (config.instruments.size() >= 100)
+            ctp::Log("event=runtime_write run_id=", store.RunId(), " write_us=",
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - write_started).count());
+        const auto pending = config.data_directory / ".collector-coverage.tmp";
+        std::ofstream output(pending, std::ios::trunc);
+        output << store.RunId() << '\t' << generation << '\t' << NowUs() << '\n';
+        for (const auto& item : snapshot.aggregation.instruments) {
+            if (item.second.last_tick_received_us)
+                output << item.first << '\t' << item.second.last_tick_trading_day << '\t'
+                       << item.second.last_tick_received_us << '\n';
+        }
+        output.close();
+        std::error_code error;
+        if (output) std::filesystem::rename(pending, config.data_directory / ".collector-coverage.tsv", error);
+        if (!output || error) ctp::Log("event=coverage_write_failed run_id=", store.RunId());
         aggregator.PruneRuntimeIntervalsBefore(runtime_status.CurrentIntervalStartUs());
         store.PruneRuntimeIntervalsBefore(runtime_status.CurrentIntervalStartUs());
     };
     try {
         publish(ProcessState::Starting);
-        api->RegisterSpi(&session);
-        api->RegisterFront(front.data());
-        api->Init();
+        connect();
         auto next_status_ms = started_ms;
         auto next_heartbeat_ms = started_ms;
-        std::int64_t logged_in_ms = -1;
+        std::int64_t logged_in_ms = -1, reconnect_ms = 0;
+        bool switched = false;
         while (!stop) {
             const auto now_ms = SteadyMs();
-            session.Pump(now_ms);
+            if (session->Fenced() && api) {
+                release();
+                session->CheckFailure();
+                reconnect_ms = now_ms + config.retry_interval_seconds * 1000;
+            }
+            if (!api && now_ms >= reconnect_ms) {
+                const auto previous = session->Status();
+                create(previous.connections, previous.disconnections);
+                connect();
+            }
+            if (api) session->Pump(now_ms);
             flush();
-            if (logged_in_ms < 0 && session.HasLoggedIn()) logged_in_ms = now_ms;
+            if (logged_in_ms < 0 && session->HasLoggedIn()) logged_in_ms = now_ms;
             if (now_ms >= next_heartbeat_ms) {
                 publish(logged_in_ms < 0 ? ProcessState::Starting : ProcessState::Running);
                 next_heartbeat_ms = now_ms + 1000;
+                if (reload && reload()) {
+                    switched = true;
+                    break;
+                }
             }
             if (now_ms >= next_status_ms) {
-                Report(session, store);
+                Report(session->Snapshot(), store, injected || config.instruments.size() <= 100);
                 next_status_ms = now_ms + config.status_interval_seconds * 1000;
             }
             if (config.run_seconds > 0 && logged_in_ms >= 0 &&
@@ -124,12 +169,12 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         release();
-        session.CheckFailure();
+        session->CheckFailure();
         if (const auto deadline = aggregator.ShutdownGraceDeadline()) {
             while (NowUs() < *deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         flush();
-        Report(session, store);
+        Report(session->Snapshot(), store, injected || config.instruments.size() <= 100);
         try { store.Finish(); }
         catch (const std::exception& error) {
             ctp::Log("utc_us=", NowUs(), " event=persistence_failed run_id=", store.RunId(),
@@ -138,7 +183,7 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
         }
         publish(ProcessState::Stopped);
         ctp::Log("utc_us=", NowUs(), " event=stop run_id=", store.RunId(),
-            " reason=", stop ? "signal" : "run_window_complete", " bars_written=", store.BarsWritten());
+            " reason=", stop ? "signal" : switched ? "universe_changed" : "run_window_complete", " bars_written=", store.BarsWritten());
         return 0;
     } catch (...) {
         release();

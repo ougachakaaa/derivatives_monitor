@@ -281,7 +281,7 @@ class FrameTest(unittest.TestCase):
         unknown = unknown_reader.latest(self.scope, at('10:00:00'))
         self.assertEqual(unknown['session_state'], 'UNKNOWN')
         self.assertIsNone(unknown['frame'])
-        outside = self.reader.latest(self.scope, datetime.fromisoformat('2027-01-04T10:00:00+08:00'))
+        outside = self.reader.latest(self.scope, datetime.fromisoformat('2028-01-04T10:00:00+08:00'))
         self.assertEqual(outside['session_state'], 'UNKNOWN')
         with self.assertRaises(ValueError):
             self.reader.latest(Scope.instrument('MO2609-C-5000', '20260909'), at('16:00:00'))

@@ -33,7 +33,7 @@ class SessionsApiTest(unittest.TestCase):
                        {'at':'2026-09-07T21:00:00'},{'at':'wrong'},{'extra':'x'}):
             self.assertEqual(self.client.get('/api/sessions',params=params).status_code,400)
         self.assertEqual(self.client.get('/api/sessions?exchange=SHFE&exchange=CFFEX').status_code,400)
-        r=self.client.get('/api/sessions',params={'at':'2027-01-04T10:00:00+08:00'})
+        r=self.client.get('/api/sessions',params={'at':'2028-01-04T10:00:00+08:00'})
         self.assertEqual(r.status_code,200)
         self.assertTrue(all(row['session_state']=='UNKNOWN' for row in r.json()['markets']))
         with TestClient(create_app(self.directory, self.directory/'missing')) as client:

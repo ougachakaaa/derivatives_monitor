@@ -9,7 +9,10 @@ from zoneinfo import ZoneInfo
 
 ZONE = ZoneInfo('Asia/Shanghai')
 DEFAULT_DIRECTORY = Path(__file__).with_name('calendars')
-CFFEX_PRODUCTS = ('IF', 'IH', 'IC', 'IM', 'TS', 'TF', 'T', 'TL', 'IO', 'HO', 'MO')
+INDEX_FUTURES = ('IF', 'IH', 'IC', 'IM')
+INDEX_OPTIONS = ('IO', 'HO', 'MO')
+INDEX_PRODUCTS = INDEX_FUTURES + INDEX_OPTIONS
+CFFEX_PRODUCTS = INDEX_FUTURES + ('TS', 'TF', 'T', 'TL') + INDEX_OPTIONS
 SHFE_PRODUCTS = ('AU', 'AG')
 PRODUCTS = {'CFFEX': CFFEX_PRODUCTS, 'SHFE': SHFE_PRODUCTS}
 # (start, end, phase); all times are Asia/Shanghai and intervals are [start,end).
@@ -88,10 +91,10 @@ class Calendar:
             if self.start > self.end or self.start.year != self.end.year:
                 raise CalendarError('calendar must cover one ordered year')
             parse_day(data['reviewed_on'])
-            if set(data['exchanges']) != set(PRODUCTS):
-                raise CalendarError('missing exchange calendar')
+            if not data['exchanges'] or not set(data['exchanges']) <= set(PRODUCTS):
+                raise CalendarError('invalid exchange calendar selection')
             for exchange, content in data['exchanges'].items():
-                if not content['sources'] or not all(isinstance(s, str) and s.startswith('https://') for s in content['sources']):
+                if not content['sources'] or not all(isinstance(s, str) and s.startswith(('https://', 'http://www.cffex.com.cn/')) for s in content['sources']):
                     raise CalendarError('calendar requires source URLs')
                 records = content['days']
                 if not isinstance(records, list) or not 1 <= len(records) <= 366:
@@ -133,14 +136,19 @@ class Calendar:
         self._periods[key] = result
         return result
 
-    def query(self, exchange, product, at):
+    def query(self, exchange, product, at, next_calendar=None):
         if at.tzinfo is None or at.utcoffset() is None:
             raise ValueError('at must be timezone aware')
         exchange, product = selected_products(exchange, product)[0]
         at = at.astimezone(ZONE)
         if not self.start <= at.date() <= self.end:
             return unknown(exchange, product, at, 'outside calendar coverage')
+        if exchange not in self.data['exchanges']:
+            return unknown(exchange, product, at, 'exchange calendar unavailable')
         periods = self.periods(exchange, product)
+        if (next_calendar and self.end + timedelta(days=1) == next_calendar.start
+                and exchange in next_calendar.data['exchanges']):
+            periods = periods + next_calendar.periods(exchange, product)
         index = bisect_right([p['start'] for p in periods], at)
         before = periods[index - 1] if index else None
         after = periods[index] if index < len(periods) else None
@@ -183,8 +191,38 @@ def sessions(at=None, exchange=None, product=None, directory=DEFAULT_DIRECTORY):
     except CalendarError:
         rows = [unknown(e, p, at, 'calendar missing or invalid for requested year') for e, p in pairs]
     else:
-        rows = [calendar.query(e, p, at) for e, p in pairs]
+        next_calendar = None
+        if calendar.end - at.date() <= timedelta(days=14):
+            try:
+                next_calendar = Calendar(Path(directory) / f'{at.year + 1}.json')
+            except CalendarError:
+                pass
+        rows = [calendar.query(e, p, at, next_calendar) for e, p in pairs]
     return dict(schema_version=1, as_of=at.isoformat(), timezone='Asia/Shanghai', markets=rows)
+
+
+def cffex_month_expiry(day, directory=DEFAULT_DIRECTORY):
+    """Reference third Friday expiry, moved to the next listed session when closed."""
+    target = parse_day(day)
+    fifteenth = target.replace(day=15)
+    third_friday = fifteenth + timedelta(days=(4 - fifteenth.weekday()) % 7)
+    try:
+        calendar = Calendar(Path(directory) / f'{target.year}.json')
+        if not calendar.start <= third_friday <= calendar.end:
+            return None
+        return next((record['trading_day'] for record in calendar.data['exchanges']['CFFEX']['days']
+                     if record['trading_day'] >= third_friday.strftime('%Y%m%d')), None)
+    except (CalendarError, KeyError):
+        return None
+
+
+def cffex_listing_day(at=None, directory=DEFAULT_DIRECTORY):
+    at = parse_at() if at is None else at.astimezone(ZONE)
+    row = sessions(at, 'CFFEX', 'IF', directory)['markets'][0]
+    latest = row['latest_session']
+    if row['session_state'] != 'UNKNOWN' and latest and latest['trading_day'] == at.strftime('%Y%m%d'):
+        return latest['trading_day']
+    return row['trading_day']
 
 
 def main():

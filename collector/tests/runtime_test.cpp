@@ -66,9 +66,16 @@ int main() {
     api.Login(7); CHECK(!session.Status().logged_in);
     session.Pump(now + 2000); api.Login(); CHECK(session.Status().logged_in);
     api.subscribe_result = -2; session.Pump(now + 2001);
-    CHECK(session.Status().instruments.at("IF2609").subscription == Subscription::NotSent);
+    CHECK(session.Status().instruments.at("IF2609").subscription == Subscription::Failed);
+    CHECK(session.Status().instruments.at("IF2609").error_id == -2);
     api.subscribe_result = 0; session.Pump(now + 3001);
+    CHECK(api.requested == std::vector<std::string>{"IO2609-C-4000"});
+    api.SubscriptionReply("IO2609-C-4000");
+    session.Pump(now + 4001);
+    CHECK(api.requested == std::vector<std::string>{"IF2609"});
     api.SubscriptionReply("IF2609");
+    api.SubscriptionReply("IF2609", 16);
+    CHECK(session.Status().instruments.at("IF2609").subscription == Subscription::Subscribed);
     auto tick = CurrentTick();
     api.spi->OnRtnDepthMarketData(&tick);
     CHECK(session.Status().instruments.at("IF2609").received == 1);
@@ -80,6 +87,35 @@ int main() {
     session.OnFrontConnected(); session.Pump(now + 4001); api.Login();
     session.Pump(now + 4002); api.SubscriptionReply("IF2609");
     CHECK(session.Status().connections == 2 && session.Status().disconnections == 1);
+
+    // TEST DOUBLE: timeout, same-code retry, stale negative and old SPI fencing.
+    AlignedBarAggregator fenced_state(config.instruments);
+    FakeApi fenced_api;
+    CtpSession fenced(fenced_api, config, fenced_state, "TEST DOUBLE - fence", true);
+    fenced_api.RegisterSpi(&fenced);
+    fenced_api.Init();
+    const auto fence_start = SteadyMs();
+    fenced.Pump(fence_start);
+    fenced_api.Login();
+    fenced.Pump(fence_start + 1);
+    fenced.Pump(fence_start + 1001);
+    fenced_api.SubscriptionReply("IO2609-C-4000", 16);
+    fenced.Pump(fence_start + 2001);
+    CHECK(fenced.Status().instruments.at("IF2609").subscription == Subscription::Failed);
+    fenced.Pump(fence_start + 3001);
+    CHECK(fenced_api.requested == std::vector<std::string>{"IF2609"});
+    fenced_api.SubscriptionReply("IF2609", 16);
+    CHECK(fenced.Status().instruments.at("IF2609").subscription == Subscription::Pending);
+    fenced_api.SubscriptionReply("IF2609");
+    CHECK(fenced.Status().instruments.at("IF2609").subscription == Subscription::Subscribed);
+    const int calls = fenced_api.subscription_calls;
+    fenced.Pump(fence_start + 99999);
+    CHECK(fenced_api.subscription_calls == calls);
+    fenced.OnFrontDisconnected(1);
+    fenced.OnFrontConnected();
+    fenced_api.SubscriptionReply("IF2609");
+    CHECK(fenced.Fenced() && !fenced.Status().connected);
+    CHECK(fenced.Status().instruments.at("IF2609").subscription == Subscription::NotSent);
 
     // Uncorrelated zero request IDs are accepted only while a login is actually pending.
     AlignedBarAggregator zero_state({"IF2609"});

@@ -26,3 +26,5 @@
 - [CFFEX IF](https://www.cffex.com.cn/hs300/)、[TL](https://www.cffex.com.cn/30tl/)、[股指期权细则](https://www.cffex.com.cn/ssxz/20221214/43100.html)：股指期货13:00–15:00、国债13:00–15:15；期权连续竞价截至14:57，之后收盘集合竞价。产品级会话不是单合约到期日交易资格，国债到期日仅上午交易的例外不应由产品状态替代合约元数据。
 
 查询示例见 [Data Provider README](../README.md)，`MARKET_CALENDAR_DIR` 的 HTTP runtime 配置见 [Query README](../../query/README.md)。日历更新不会启动、停止或修改 Collector；系统操作见 [Operations](../../docs/operations.md)。
+
+[2027 CFFEX 年历](2027.json)依据 [中金所发〔2026〕60号](http://www.cffex.com.cn/cn/jystz/20261218/48964.html)逐项核对。SHFE 的 2027 参考数据缺失时仅该交易所返回 UNKNOWN。

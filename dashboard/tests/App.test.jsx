@@ -59,8 +59,8 @@ test('PARTIAL is visible without suppressing a usable API value', async () => {
 
 test('STALE current result is not presented as currently usable', async () => {
   mount(path => path.startsWith('/api/skew/latest') ? response({ ...current, current_usable: false, reasons: ['STALE_QUOTE'], quality: { ...quality, stale_count: 2 } }) : undefined);
-  await screen.findByText('当前不可用');
-  expect(screen.getByText('STALE_QUOTE')).toBeTruthy();
+  await screen.findByText('STALE_QUOTE');
+  expect(screen.getByTestId('business-state').textContent).toBe('当前不可用');
   expect(screen.getByText('不声称实时有效')).toBeTruthy();
 });
 
@@ -107,4 +107,38 @@ test('diagnostic data remains available but failures clear its old evidence inde
   await screen.findAllByText(/diagnostic unavailable/);
   expect(screen.queryAllByText('运行正常')).toHaveLength(0);
   expect(screen.getByTestId('skew-value').textContent).toBe('1.23 vp');
+});
+
+test('TEST DOUBLE coverage rollover clears late review and sends only the selected month', async () => {
+  let months = ['2701', '2703'];
+  let failCoverage = false;
+  let finishReview;
+  const fetch = mount(path => {
+    if (path === '/api/coverage') {
+      if (failCoverage) return Promise.reject(new Error('fixture outage'));
+      return response({ groups: months.map(month => ({ product: 'MO', month, listed: 2 })) });
+    }
+    if (path.startsWith('/api/skew/minute')) {
+      return new Promise(resolve => { finishReview = resolve; });
+    }
+  }, 35);
+  const month = screen.getByLabelText('MO 到期月');
+  await waitFor(() => expect(month.value).toBe('2701'));
+  fireEvent.change(month, { target: { value: '2703' } });
+  await waitFor(() => expect(month.value).toBe('2703'));
+  fireEvent.click(screen.getByRole('button', { name: '回看指定分钟' }));
+  await waitFor(() => expect(finishReview).toBeTypeOf('function'));
+  failCoverage = true;
+  await screen.findByText(/fixture outage/);
+  expect(month.value).toBe('2703');
+  months = ['2702']; failCoverage = false;
+  await waitFor(() => expect(month.value).toBe('2702'));
+  finishReview(response({ ...current, historical: true }));
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.includes('/api/skew/series') && url.includes('month=2702'))).toBe(true));
+  expect(screen.queryByText('历史分钟')).toBeNull();
+  months = [];
+  await waitFor(() => expect(month.value).toBe(''));
+  const since = fetch.mock.calls.length;
+  await waitFor(() => expect(fetch.mock.calls.slice(since).some(([url]) =>
+    url.startsWith('/api/skew/latest') && !url.includes('month='))).toBe(true));
 });

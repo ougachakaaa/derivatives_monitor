@@ -43,6 +43,44 @@ class UniverseTest(unittest.TestCase):
         self.assertNotIn('IO', incomplete)
         self.assertIn('IF', incomplete)
 
+    def test_index_duplicate_missing_month_and_no_shfe_dependency(self):
+        # TEST DOUBLE: one visually complete option pair is insufficient.
+        filename = 'http://www.cffex.com.cn/sj/jycs/202609/07/index.xml'
+        parsed, errors = u.parse_cffex(xml(['IF2609', 'IF2609', 'MO2609-C-3000', 'MO2609-P-3000']),
+                                       '20260907', u.INDEX_PRODUCTS)
+        self.assertIn('duplicate', errors['IF'])
+        self.assertIn('MO', parsed)
+        requests = []
+        def fetch(url):
+            requests.append(url)
+            if url == filename:
+                return xml(['IF2609', 'MO2609-C-3000', 'MO2609-P-3000'])
+            raise OSError('TEST DOUBLE unavailable')
+        discovered, failures = u.discover(fetch, '20260907', index_only=True)
+        manifest = u.merge({}, discovered, failures, '20260907', {'CFFEX': '20260907'}, index_only=True)
+        self.assertEqual(set(manifest['products']), set(u.INDEX_PRODUCTS))
+        self.assertFalse(any('shfe.com' in url for url in requests))
+        self.assertFalse(manifest['complete'])
+        self.assertGreater(len(manifest['products']['MO']['missing_months']), 0)
+        self.assertEqual(manifest['products']['MO']['months']['2609']['pairs'], 1)
+
+    def test_index_whole_pair_omission_preserves_old_and_unverified_expiry_is_bounded(self):
+        # TEST DOUBLE: a response can contain only complete pairs and still omit a strike.
+        names = ['MO2609-C-3000', 'MO2609-P-3000', 'MO2609-C-3100', 'MO2609-P-3100']
+        def response(codes, source_day):
+            return {'MO': dict(instruments=[u.contract(code, '20260918') for code in codes],
+                               verified=True, stale=False, data_date=source_day, source='TEST DOUBLE')}
+        day = '20260907'
+        first = u.merge({}, response(names, day), {}, day, {'CFFEX': day}, index_only=True)
+        day = '20260908'
+        second = u.merge(first, response(names[:2], day), {}, day, {'CFFEX': day}, index_only=True)
+        entry = second['products']['MO']
+        self.assertEqual(entry['retained'], 2)
+        self.assertEqual(entry['discovered_count'], 2)
+        self.assertEqual(entry['completeness'], 'partial')
+        self.assertEqual(entry['months']['2609']['pairs'], 2)
+        self.assertFalse(u.still_valid(u.contract('MO2609-C-3000'), '20261001'))
+
     def test_sina_exact_codes_and_selector(self):
         months = u.parse_expiries(b'<li data-value="io2609">x</li><li data-value="io2612">y</li>', 'IO')
         self.assertEqual(months, ['2609', '2612'])
@@ -123,7 +161,7 @@ class UniverseTest(unittest.TestCase):
 
     def test_startup_and_scheduled_retries(self):
         with tempfile.TemporaryDirectory() as folder:
-            args = ['universe.py', '--data-dir', folder, '--date', '20260907']
+            args = ['universe.py', '--legacy-scope', '--data-dir', folder, '--date', '20260907']
             partial = found(['IF2609'])
             with patch.object(u, 'discover', return_value=(partial, {})) as fetch:
                 with patch('sys.argv', args): self.assertEqual(u.main(), 2)
@@ -136,9 +174,23 @@ class UniverseTest(unittest.TestCase):
                 status_path.write_text(json.dumps(status))
                 with patch('sys.argv', args + ['--scheduled']): self.assertEqual(u.main(), 0)
                 self.assertEqual(fetch.call_count, 2)
-                with patch('sys.argv', ['universe.py', '--data-dir', folder, '--date', '20260908', '--if-needed']):
+                with patch('sys.argv', ['universe.py', '--legacy-scope', '--data-dir', folder, '--date', '20260908', '--if-needed']):
                     u.main()
                 self.assertEqual(fetch.call_count, 3)
+
+    def test_watch_retries_preopen_slots_and_rolls_to_new_trading_day(self):
+        # TEST DOUBLE clock with a failed attempt at every scheduled slot.
+        times = [datetime.fromisoformat(value).astimezone(u.ZONE) for value in (
+            '2026-12-31T08:44:00+08:00', '2026-12-31T08:45:00+08:00',
+            '2026-12-31T08:45:15+08:00', '2026-12-31T09:00:00+08:00',
+            '2026-12-31T09:15:00+08:00', '2027-01-01T09:15:00+08:00',
+            '2027-01-04T08:44:00+08:00')]
+        with patch.object(u, 'datetime') as clock, patch.object(u, 'refresh', return_value=2) as refresh, \
+                patch.object(u.time, 'sleep'):
+            clock.now.side_effect = times
+            with self.assertRaises(StopIteration):
+                u.watch(object())
+        self.assertEqual(refresh.call_count, 5)
 
     def test_shfe_exact_official_codes_and_lifetime(self):
         def payload(code, commodity, **extra):

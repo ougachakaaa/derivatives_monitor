@@ -30,6 +30,7 @@ data_provider/**
 !data_provider/calendars/
 data_provider/calendars/**
 !data_provider/calendars/2026.json
+!data_provider/calendars/2027.json
 !data_provider/tests/
 data_provider/tests/**
 !data_provider/tests/__init__.py

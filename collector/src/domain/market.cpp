@@ -132,6 +132,7 @@ bool AlignedBarAggregator::Receive(const CThostFtdcDepthMarketDataField& data, s
     stats_.last_tick_received_us = received_us;
     ++instrument_stats.ticks_received;
     instrument_stats.last_tick_received_us = received_us;
+    instrument_stats.last_tick_trading_day = trading_day;
     const auto event_us = *parsed;
     const auto bucket_start_us = FloorBucket(event_us);
     const auto bucket_end_us = bucket_start_us + kBarIntervalUs;

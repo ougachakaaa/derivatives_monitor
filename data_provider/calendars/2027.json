@@ -1,0 +1,988 @@
+{
+  "schema_version": 1,
+  "version": "2027-cffex-20261229",
+  "valid_from": "20270101",
+  "valid_through": "20271231",
+  "reviewed_on": "20261229",
+  "exchanges": {
+    "CFFEX": {
+      "sources": [
+        "http://www.cffex.com.cn/cn/jystz/20261218/48964.html"
+      ],
+      "days": [
+        {
+          "trading_day": "20270104",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270105",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270106",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270107",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270108",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270111",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270112",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270113",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270114",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270115",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270118",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270119",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270120",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270121",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270122",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270125",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270126",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270127",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270128",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270129",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270201",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270202",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270203",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270204",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270215",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270216",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270217",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270218",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270219",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270222",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270223",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270224",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270225",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270226",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270301",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270302",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270303",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270304",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270305",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270308",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270309",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270310",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270311",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270312",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270315",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270316",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270317",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270318",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270319",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270322",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270323",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270324",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270325",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270326",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270329",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270330",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270331",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270401",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270402",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270406",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270407",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270408",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270409",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270412",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270413",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270414",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270415",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270416",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270419",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270420",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270421",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270422",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270423",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270426",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270427",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270428",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270429",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270430",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270506",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270507",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270510",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270511",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270512",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270513",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270514",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270517",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270518",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270519",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270520",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270521",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270524",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270525",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270526",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270527",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270528",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270531",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270601",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270602",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270603",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270604",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270607",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270608",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270610",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270611",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270614",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270615",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270616",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270617",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270618",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270621",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270622",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270623",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270624",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270625",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270628",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270629",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270630",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270701",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270702",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270705",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270706",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270707",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270708",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270709",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270712",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270713",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270714",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270715",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270716",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270719",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270720",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270721",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270722",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270723",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270726",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270727",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270728",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270729",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270730",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270802",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270803",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270804",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270805",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270806",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270809",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270810",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270811",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270812",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270813",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270816",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270817",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270818",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270819",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270820",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270823",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270824",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270825",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270826",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270827",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270830",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270831",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270901",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270902",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270903",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270906",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270907",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270908",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270909",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270910",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270913",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270914",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270916",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270917",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270920",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270921",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270922",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270923",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270924",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270927",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270928",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270929",
+          "night_start": null
+        },
+        {
+          "trading_day": "20270930",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271008",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271011",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271012",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271013",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271014",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271015",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271018",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271019",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271020",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271021",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271022",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271025",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271026",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271027",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271028",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271029",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271101",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271102",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271103",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271104",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271105",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271108",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271109",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271110",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271111",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271112",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271115",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271116",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271117",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271118",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271119",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271122",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271123",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271124",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271125",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271126",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271129",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271130",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271201",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271202",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271203",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271206",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271207",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271208",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271209",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271210",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271213",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271214",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271215",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271216",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271217",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271220",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271221",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271222",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271223",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271224",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271227",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271228",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271229",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271230",
+          "night_start": null
+        },
+        {
+          "trading_day": "20271231",
+          "night_start": null
+        }
+      ]
+    }
+  }
+}

@@ -110,8 +110,7 @@ class DeployTest(unittest.TestCase):
         secret = b'secret$(touch NEVER_EXECUTE)'
         try:
             for prompt, answer in [(b'FrontMdAddr [', b''), (b'BrokerID [', b''),
-                                   (b'UserID', b'demo'), (b'Password', secret),
-                                   (b'Instruments', b'IF2609,IO2609-C-4000')]:
+                                   (b'UserID', b'demo'), (b'Password', secret)]:
                 deadline = time.monotonic() + 5
                 while prompt not in transcript:
                     self.assertLess(time.monotonic(), deadline)
@@ -131,6 +130,7 @@ class DeployTest(unittest.TestCase):
         path = self.collector / 'config.ini'
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertIn('ConnectTimeoutSeconds=120', path.read_text())
+        self.assertIn('Instruments=\n', path.read_text())
         self.assertNotIn('SnapshotIntervalMs', path.read_text())
         self.assertIn(secret.decode(), path.read_text())
         self.assertNotIn(secret, transcript)
@@ -166,8 +166,8 @@ class DeployTest(unittest.TestCase):
         preflight = next(i for i, a in enumerate(calls) if a[0]=='run')
         up = next(i for i, a in enumerate(calls) if a[0]=='compose' and len(a)>5 and a[5]=='up')
         self.assertLess(build, preflight); self.assertLess(preflight, up)
-        self.assertEqual(calls[build][-3:], ['collector', 'query', 'dashboard'])
-        self.assertEqual(calls[up][-3:], ['collector', 'query', 'dashboard'])
+        self.assertEqual(calls[build][-4:], ['collector', 'query', 'dashboard', 'universe'])
+        self.assertEqual(calls[up][-4:], ['collector', 'query', 'dashboard', 'universe'])
         checks = [a for a in calls[preflight:up] if a[0] == 'run']
         self.assertEqual(len(checks), 3)
         self.assertIn('derivatives-monitor-query:local', checks[1])

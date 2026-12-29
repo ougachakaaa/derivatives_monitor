@@ -59,6 +59,7 @@ struct MarketBar {
 };
 
 struct InstrumentAggregationStats {
+    std::string last_tick_trading_day;
     std::uint64_t ticks_received = 0;
     std::int64_t last_tick_received_us = 0;
     std::uint64_t callbacks_accepted = 0;

@@ -51,6 +51,7 @@ chmod 600 "$COLLECTOR_DIR/config.ini"
 cat > "$work/override.yaml" <<YAML
 services:
   collector:
+    command: ["--config", "/app/config.ini"]
     image: $project:collector
     environment:
       DM_TEST_DAY1: "20260904"

@@ -73,6 +73,7 @@ chmod 600 "$COLLECTOR_DIR/config.ini"
 cat > "$work/override.yaml" <<YAML
 services:
   collector:
+    command: ["--config", "/app/config.ini"]
     image: $runtime_image
     environment:
       LD_PRELOAD: /opt/test/libfake_md.so

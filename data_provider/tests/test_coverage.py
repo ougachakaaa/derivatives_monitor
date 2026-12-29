@@ -9,6 +9,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 from data_provider.contract_coverage import coverage
 from data_provider.errors import DataUnavailableError
+from data_provider.runtime_status import diagnostic
 from data_provider.storage import Store
 
 
@@ -19,6 +20,10 @@ class CoverageTest(unittest.TestCase):
         self.directory = Path(self.temp.name)
         self.store = Store(self.directory)
         self.now = time.time_ns() // 1000
+        clock = patch('data_provider.contract_coverage.diagnostic',
+                      side_effect=lambda snapshot: diagnostic(snapshot, now_us=self.now))
+        clock.start()
+        self.addCleanup(clock.stop)
         self.today = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d')
         self.hb = dict(schema_version=1, run_id='a'*32, updated_us=self.now, process_state='running',
             connected=True, logged_in=True, connections=1, disconnections=0, expected=3, subscribed=2,
@@ -65,6 +70,22 @@ class CoverageTest(unittest.TestCase):
             self.get()
         (self.directory / 'collector-runtime.sqlite').unlink()
         self.assertFalse(self.get()['collector_current'])
+
+    def test_formal_scope_requires_matching_run_and_ctp_day_for_window_counts(self):
+        manifest = json.loads((self.directory / 'universe/current/manifest.json').read_text())
+        manifest.update(scope='cffex-index', generation='fixture-generation')
+        self.write('universe/current/manifest.json', manifest)
+        path = self.directory / '.collector-coverage.tsv'
+        def window(run, day, received):
+            path.write_text(f'{run}\tfixture-generation\t{self.now}\nIF2609\t{day}\t{received}\n')
+            with patch('data_provider.contract_coverage.cffex_listing_day', return_value=self.today):
+                result = self.get()
+            self.assertEqual({row['product'] for row in result['groups']}, {'IF', 'IH', 'IC', 'IM', 'IO', 'HO', 'MO'})
+            return next(row for row in result['groups'] if row['product'] == 'IF')
+        self.assertIsNone(window('b' * 32, self.today, self.now)['received'])
+        self.assertEqual(window('a' * 32, '20000103', self.now)['received'], 0)
+        self.assertEqual(window('a' * 32, self.today, self.now - 31_000_000)['received'], 0)
+        self.assertEqual(window('a' * 32, self.today, self.now)['received'], 1)
 
     def test_shfe_night_target_date_and_market_health_separation(self):
         now = datetime.fromisoformat('2026-09-07T23:00:00+08:00')

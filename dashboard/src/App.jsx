@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 const number = value => value == null ? '—' : Number(value).toLocaleString('zh-CN');
 const metric = value => value == null ? '—' : `${Number(value).toFixed(2)} vp`;
@@ -83,11 +83,23 @@ function BusinessReport({ result, series, loading, error, seriesError, view, onC
 }
 
 function HistoryControls({ days, month, onResult, onError }) {
+  const request = useRef(null);
+  useEffect(() => () => request.current?.abort(), []);
   const [historyDay, setHistoryDay] = useState(''), [historyTime, setHistoryTime] = useState('09:30'), [busy, setBusy] = useState(false);
   useEffect(() => { if (!historyDay && days.length) setHistoryDay(days[0].day); }, [days, historyDay]);
   const submit = async event => { event.preventDefault(); if (!historyDay || !historyTime) return; setBusy(true); onResult(null); onError('');
     const minute = `${historyDay.slice(0, 4)}-${historyDay.slice(4, 6)}-${historyDay.slice(6, 8)}T${historyTime}:00+08:00`;
-    try { onResult(await get(`/api/skew/minute?${query({ day: historyDay, minute, month })}`)); } catch (error) { onError(error.message); } finally { setBusy(false); }
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    try {
+      const result = await get(`/api/skew/minute?${query({ day: historyDay, minute, month })}`, controller.signal);
+      if (!controller.signal.aborted) onResult(result);
+    } catch (error) {
+      if (!controller.signal.aborted) onError(error.message);
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
   };
   return <form className="history-controls" onSubmit={submit}><div><label htmlFor="history-day">交易日</label><select id="history-day" value={historyDay} onChange={event => setHistoryDay(event.target.value)} required><option value="">请选择</option>{days.map(item => <option key={item.day} value={item.day}>{item.day}</option>)}</select></div><div><label htmlFor="history-time">连续交易分钟</label><input id="history-time" aria-label="回看分钟" type="time" step="60" value={historyTime} onChange={event => setHistoryTime(event.target.value)} required /></div><button type="submit" disabled={busy || !historyDay}>{busy ? '正在回看…' : '回看指定分钟'}</button></form>;
 }
@@ -100,29 +112,42 @@ function Diagnostics({ health, healthError, days, daysError, diagnosticDay, setD
     <section className="cards" aria-label="服务健康"><article><h2>Python API</h2><strong className={health ? 'good' : 'warn'}>{health ? '运行正常' : '不可达 / 状态未知'}</strong><p>{healthError || (health ? (health.data.readable ? '共享数据目录可读' : health.data.error) : '正在检查…')}</p></article><article><h2>C++ Collector</h2><strong className={collector?.status === 'running' ? 'good' : 'warn'}>{healthLabels[collector?.status] || '状态未知'}</strong><p>主循环：{collector?.process_alive ? '心跳有效' : '未确认存活'} · CTP：{ctp}</p><p>订阅 {freshHeartbeat ? `${number(heartbeat.subscribed)} / ${number(heartbeat.expected)}` : '—'}</p></article></section>
     <p className="muted">应用状态来自 API 与 Collector 心跳；休市无新行情不等于进程停止。</p>
     <section className="panel" aria-label="市场交易时段"><h2>市场交易时段</h2>{sessionsError && <p role="alert">市场时段读取失败：{sessionsError}。当前时段未知，未显示旧状态。</p>}{sessions && <div className="table-wrap"><table><thead><tr><th>交易所</th><th>品种</th><th>逻辑交易日</th><th>交易时段状态</th><th>日 / 夜盘</th><th>交易阶段</th><th>最近时段</th><th>下一时段</th></tr></thead><tbody>{sessions.markets?.map(row => <tr key={`${row.exchange}-${row.product}`} data-testid={`market-${row.exchange}-${row.product}`}><td>{row.exchange}</td><td>{row.product}</td><td>{row.trading_day || '未知'}</td><td>{sessionStateLabels[row.session_state] || '未知'} ({row.session_state}){row.reason && <div>{row.reason}</div>}</td><td>{sessionLabels[row.session] || '—'}</td><td>{phaseLabels[row.phase] || '—'}</td><td>{period(row.latest_session)}</td><td>{period(row.next_session)}</td></tr>)}</tbody></table></div>}</section>
-    <section className="panel" aria-label="多市场覆盖统计"><h2>多市场覆盖统计</h2>{coverageError && <p role="alert">覆盖统计读取失败：{coverageError}。未显示旧数据。</p>}{coverage && <><p className={coverage.complete ? 'good' : 'warn'}>{coverage.complete ? '全部目标订阅成功' : '覆盖尚未完整确认'}</p><div className="table-wrap"><table><thead><tr><th>交易所</th><th>品种</th><th>月份</th><th>发现 / 清单 / 目标</th><th>已订阅</th><th>失败</th><th>已接收</th><th>无推送</th><th>清单</th></tr></thead><tbody>{coverage.groups?.map(row => <tr key={`${row.exchange}-${row.product}-${row.month}`}><td>{row.exchange || 'CFFEX'}</td><td>{row.product}</td><td>{row.month}</td><td>{number(row.discovered)} / {number(row.listed)} / {number(row.target)}</td><td>{number(row.subscribed)}</td><td>{number(row.failed)}</td><td>{number(row.received)}</td><td>{row.no_push ? `已订阅暂无推送 (${number(row.no_push)})` : '0'}</td><td>{row.verified ? '官方已核对' : row.stale ? '清单缺失或过期' : '公开链条待核对'}</td></tr>)}</tbody></table></div></>}</section>
+    <section className="panel" aria-label="多市场覆盖统计"><h2>多市场覆盖统计</h2>{coverageError && <p role="alert">覆盖统计读取失败：{coverageError}。未显示旧数据。</p>}{coverage && <><p className={coverage.complete ? 'good' : 'warn'}>{coverage.complete ? '全部目标订阅成功' : '覆盖尚未完整确认'}</p><div className="table-wrap"><table><thead><tr><th>交易所</th><th>品种</th><th>月份</th><th>发现 / 清单 / 目标</th><th>已订阅</th><th>等待</th><th>失败</th><th>已接收</th><th>无推送</th><th>缺少 / 额外目标</th><th>清单</th></tr></thead><tbody>{coverage.groups?.map(row => <tr key={`${row.exchange}-${row.product}-${row.month}`}><td>{row.exchange || 'CFFEX'}</td><td>{row.product}</td><td>{row.month}</td><td>{number(row.discovered)} / {number(row.listed)} / {number(row.target)}</td><td>{number(row.subscribed)}</td><td>{number(row.pending)}</td><td>{number(row.failed)}</td><td>{number(row.received)}</td><td>{row.no_push ? `已订阅暂无推送 (${number(row.no_push)})` : number(row.no_push)}</td><td>{number(row.missing_targets?.length)} / {number(row.extra_targets?.length)}</td><td>{row.stale ? '清单缺失或过期' : row.verified ? '来源为当日官方清单' : '公开链条待核对'}</td></tr>)}</tbody></table></div></>}</section>
     <section className="panel"><div className="section-title"><h2>采集数据量</h2><label>交易日 <select aria-label="诊断交易日" value={diagnosticDay} onChange={event => setDiagnosticDay(event.target.value)}><option value="">请选择</option>{days.map(item => <option key={item.day} value={item.day}>{item.day}</option>)}</select></label></div>{daysError && <p role="alert">交易日列表读取失败：{daysError}</p>}{!daysError && !days.length && <p>暂无交易日文件。</p>}{dataError && <p role="alert">数据读取失败：{dataError}。未显示旧数据。</p>}<div className="metrics"><div><span>日 snapshot 行数</span><strong data-testid="rows">{number(current?.summary.rows)}</strong></div><div><span>文件 + WAL 占用</span><strong>{current ? `${(current.summary.size_bytes / 1048576).toFixed(2)} MiB` : '—'}</strong></div><div><span>本次运行接收 / 写入</span><strong>{freshHeartbeat ? `${number(heartbeat.accepted)} / ${number(heartbeat.written)}` : '—'}</strong></div></div><p className="muted">snapshot 是采样结果，不等于原始 tick。最后接收：{freshHeartbeat ? timestamp(heartbeat.last_received_us) : '未知'} · 刷新：{current ? timestamp(updated * 1000) : '暂无'}</p>{current && <p className="muted">最近 run 来源：{[...new Set(current.summary.runs.map(run => run.source))].join('、') || '暂无'}</p>}</section>
     <section className="panel"><h2>最近 20 条 snapshot</h2><div className="table-wrap"><table><thead><tr><th>合约</th><th>最新价</th><th>买一 / 卖一</th><th>成交量</th><th>接收时间</th></tr></thead><tbody>{current?.snapshots.rows.map(row => <tr key={row.id}><td>{row.InstrumentID}</td><td>{number(row.LastPrice)}</td><td>{number(row.BidPrice1)} / {number(row.AskPrice1)}</td><td>{number(row.Volume)}</td><td>{timestamp(row.received_us)}</td></tr>)}</tbody></table></div></section>
   </div></details>;
 }
 
 export default function App({ pollMs = 5000 }) {
-  const [month, setMonth] = useState('');
+  const [choice, setChoice] = useState(null);
   const [health, setHealth] = useState(null), [healthError, setHealthError] = useState(''); const [days, setDays] = useState([]), [daysError, setDaysError] = useState('');
   const [diagnosticDay, setDiagnosticDay] = useState(''), [data, setData] = useState(null), [dataError, setDataError] = useState(''), [updated, setUpdated] = useState(null);
   const [coverage, setCoverage] = useState(null), [coverageError, setCoverageError] = useState(''); const [sessions, setSessions] = useState(null), [sessionsError, setSessionsError] = useState('');
-  const [latest, setLatest] = useState(null), [series, setSeries] = useState(null), [businessError, setBusinessError] = useState(''), [seriesError, setSeriesError] = useState(''), [businessLoading, setBusinessLoading] = useState(true);
-  const [history, setHistory] = useState(null), [historyError, setHistoryError] = useState('');
+
 
   useEffect(() => { let cancelled = false, busy = false, controller; const refresh = async () => { if (busy) return; busy = true; controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 4000);
     const update = async (work, success, failure) => { try { const value = await work; if (!cancelled) success(value); } catch (error) { if (!cancelled) failure(error.name === 'AbortError' ? '请求超时' : error.message); } };
-    try { await Promise.all([update(get('/api/sessions', controller.signal), value => { setSessions(value); setSessionsError(''); }, error => { setSessions(null); setSessionsError(error); }), update(get('/api/coverage', controller.signal), value => { setCoverage(value); setCoverageError(''); }, error => { setCoverage(null); setCoverageError(error); }), update(get('/api/health', controller.signal), value => { setHealth(value); setHealthError(''); }, error => { setHealth(null); setHealthError(error); }), update(get('/api/days', controller.signal), value => { setDays(value.days); setDaysError(''); if (!diagnosticDay && value.days.length) setDiagnosticDay(value.days[0].day); }, error => { setDays([]); setDaysError(error); }), ...(diagnosticDay ? [update(Promise.all([get(`/api/summary?day=${encodeURIComponent(diagnosticDay)}`, controller.signal), get(`/api/snapshots?day=${encodeURIComponent(diagnosticDay)}&limit=20`, controller.signal)]), ([summary, snapshots]) => { setData({ day: diagnosticDay, summary, snapshots }); setDataError(''); setUpdated(Date.now()); }, error => { setData(null); setDataError(error); })] : [])]); } finally { clearTimeout(timeout); busy = false; }
+    try { await Promise.all([update(get('/api/sessions', controller.signal), value => { setSessions(value); setSessionsError(''); }, error => { setSessions(null); setSessionsError(error); }), update(get('/api/coverage', controller.signal), value => { setCoverage(value); setCoverageError(''); }, error => setCoverageError(error)), update(get('/api/health', controller.signal), value => { setHealth(value); setHealthError(''); }, error => { setHealth(null); setHealthError(error); }), update(get('/api/days', controller.signal), value => { setDays(value.days); setDaysError(''); if (!diagnosticDay && value.days.length) setDiagnosticDay(value.days[0].day); }, error => { setDays([]); setDaysError(error); }), ...(diagnosticDay ? [update(Promise.all([get(`/api/summary?day=${encodeURIComponent(diagnosticDay)}`, controller.signal), get(`/api/snapshots?day=${encodeURIComponent(diagnosticDay)}&limit=20`, controller.signal)]), ([summary, snapshots]) => { setData({ day: diagnosticDay, summary, snapshots }); setDataError(''); setUpdated(Date.now()); }, error => { setData(null); setDataError(error); })] : [])]); } finally { clearTimeout(timeout); busy = false; }
   }; refresh(); const timer = setInterval(refresh, pollMs); return () => { cancelled = true; clearInterval(timer); controller?.abort(); }; }, [diagnosticDay, pollMs]);
 
   const moMonths = useMemo(() => [...new Set((coverage?.groups || [])
-    .filter(row => row.product === 'MO' && /^[0-9]{2}(?:0[1-9]|1[0-2])$/.test(row.month))
+    .filter(row => row.product === 'MO' && row.listed !== 0 && /^[0-9]{2}(?:0[1-9]|1[0-2])$/.test(row.month))
     .map(row => row.month))].sort(), [coverage]);
-  useEffect(() => { if (!month && moMonths.length) setMonth(moMonths[0]); }, [month, moMonths]);
+  const month = choice === '' || moMonths.includes(choice) ? choice : (moMonths[0] || '');
+  useEffect(() => {
+    if (coverage && choice !== month) setChoice(month || null);
+  }, [choice, coverage, month]);
+
+
+  return <main><header><div><p className="eyebrow">DERIVATIVES MONITOR</p><h1>MO Skew 业务汇报</h1></div><div className="month-control"><label htmlFor="month">MO 到期月</label><select id="month" aria-label="MO 到期月" value={month} onChange={event => setChoice(event.target.value)}><option value="">服务默认月</option>{moMonths.map(value => <option key={value} value={value}>MO{value}</option>)}</select><span>每 5 秒刷新 · 北京时间</span></div></header>
+    {(coverage || coverageError) && <SkewReport key={month} {...{ days, month, pollMs }} />}
+    <Diagnostics {...{ health, healthError, days, daysError, diagnosticDay, setDiagnosticDay, data, dataError, updated, coverage: coverageError ? null : coverage, coverageError, sessions, sessionsError }} />
+  </main>;
+}
+
+function SkewReport({ days, month, pollMs }) {
+  const [latest, setLatest] = useState(null), [series, setSeries] = useState(null), [businessError, setBusinessError] = useState(''), [seriesError, setSeriesError] = useState(''), [businessLoading, setBusinessLoading] = useState(true);
+  const [history, setHistory] = useState(null), [historyError, setHistoryError] = useState('');
   useEffect(() => { let cancelled = false, busy = false, controller; setLatest(null); setSeries(null); setBusinessError(''); setSeriesError(''); setHistory(null); setHistoryError(''); setBusinessLoading(true);
     const refresh = async () => { if (busy) return; busy = true; controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 4000);
       try { const current = await get(`/api/skew/latest?${query({ month })}`, controller.signal); if (cancelled) return; setLatest(current); setBusinessError(''); setBusinessLoading(false); if (current.scope?.trading_day) { try { const daily = await get(`/api/skew/series?${query({ day: current.scope.trading_day, month })}`, controller.signal); if (!cancelled) { setSeries(daily); setSeriesError(''); } } catch (error) { if (!cancelled) { setSeries(null); setSeriesError(error.name === 'AbortError' ? '请求超时' : error.message); } } } else { setSeries(null); setSeriesError(''); }
@@ -130,9 +155,8 @@ export default function App({ pollMs = 5000 }) {
     }; refresh(); const timer = setInterval(refresh, pollMs); return () => { cancelled = true; clearInterval(timer); controller?.abort(); }; }, [month, pollMs]);
 
   const displayed = history || latest;
-  return <main><header><div><p className="eyebrow">DERIVATIVES MONITOR</p><h1>MO Skew 业务汇报</h1></div><div className="month-control"><label htmlFor="month">MO 到期月</label><select id="month" aria-label="MO 到期月" value={month} onChange={event => setMonth(event.target.value)}><option value="">服务默认月</option>{moMonths.map(value => <option key={value} value={value}>MO{value}</option>)}</select><span>每 5 秒刷新 · 北京时间</span></div></header>
+  return <>
     <BusinessReport result={displayed} series={history ? null : series} loading={businessLoading && !history} error={historyError || businessError} seriesError={history ? '' : seriesError} view={history ? 'history' : 'current'} onCurrent={() => { setHistory(null); setHistoryError(''); }} />
     <section className="panel review" aria-label="分钟回看"><div className="section-title"><div><p className="kicker">当日走势与回看</p><h2>指定一个已封口的连续交易分钟</h2></div><span className="muted">历史结果始终标记为历史，不会显示为当前值。</span></div><HistoryControls days={days} month={month} onResult={setHistory} onError={setHistoryError} /><Trend series={series} selectedMinute={history?.minute} /></section>
-    <Diagnostics {...{ health, healthError, days, daysError, diagnosticDay, setDiagnosticDay, data, dataError, updated, coverage, coverageError, sessions, sessionsError }} />
-  </main>;
+  </>;
 }

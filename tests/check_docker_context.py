@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICES = ('collector', 'query', 'dashboard')
+SERVICES = ('collector', 'query', 'dashboard', 'collector/scripts')
 SENSITIVE_SUFFIXES = ('.key', '.pem', '.p12', '.pfx', '.db', '.log')
 RUNTIME_PARTS = {'data', 'flow', 'build', 'dist', 'node_modules', '__pycache__',
                  'tmp', 'artifacts'}
@@ -30,6 +30,8 @@ def declared_files(service, root=ROOT):
 
 def validate_declared(service, expected, root=ROOT):
     allowed_roots = {service, 'data_provider', 'analytics'} if service == 'query' else {service}
+    if service == 'collector/scripts':
+        allowed_roots = {'collector', 'data_provider'}
     tracked = set(subprocess.check_output(
         ['git', 'ls-files', '--', *sorted(allowed_roots)], cwd=root, text=True).splitlines())
     for relative in expected:

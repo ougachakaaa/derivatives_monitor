@@ -1,10 +1,27 @@
 #include "ingestion/session.hpp"
 
 namespace collector {
+namespace {
+constexpr unsigned kSubscriptionAttempts = 4;
+constexpr int kSubscriptionTimeout = -10001;
+
+// CTP response codes 16/17 denote a missing or non-tradable instrument. Submission
+// return codes are a separate namespace and always use the bounded retry path.
+bool PermanentSubscriptionError(int code) { return code == 9 || code == 16 || code == 17; }
+}
+
+void CtpSession::Retry(InstrumentStatus& value, int error, std::int64_t now_ms) {
+    value.subscription = Subscription::Failed;
+    value.error_id = error;
+    value.retry_ms = value.attempts < kSubscriptionAttempts
+        ? now_ms + std::min(60, config_.retry_interval_seconds * (1 << (value.attempts - 1))) * 1000
+        : 0;
+}
 
 void CtpSession::OnFrontConnected() {
     Callback([&] {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (fenced_) return;
         status_.connected = true; status_.logged_in = false; status_.login_day.clear();
         ++status_.connections;
         login_pending_ = false; active_login_id_ = 0; next_login_ms_ = 0;
@@ -17,6 +34,8 @@ void CtpSession::OnFrontDisconnected(int reason) {
     Callback([&] {
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (fenced_) return;
+            fenced_ = fence_disconnect_;
             status_.connected = false; status_.logged_in = false; status_.login_day.clear();
             ++status_.disconnections;
             login_pending_ = false; active_login_id_ = 0;
@@ -42,7 +61,7 @@ void CtpSession::OnRspUserLogin(CThostFtdcRspUserLoginField* response, CThostFtd
         if (status_.logged_in) {
             status_.ever_logged_in = true;
             status_.login_day = ctp::FieldString(response->TradingDay);
-            next_subscription_ms_ = 0;
+            next_subscription_ms_ = next_expiry_check_ms_ = 0;
         }
         Log("event=login_response request_id=", id, " error_id=", error,
             " logged_in=", status_.logged_in, " trading_day=", status_.login_day);
@@ -56,11 +75,28 @@ void CtpSession::OnRspSubMarketData(CThostFtdcSpecificInstrumentField* instrumen
         const auto id = instrument ? ctp::FieldString(instrument->InstrumentID) : "";
         const int error = info ? info->ErrorID : 0;
         auto it = status_.instruments.find(id);
-        if (it != status_.instruments.end() && it->second.subscription == Subscription::Pending) {
-            it->second.subscription = error == 0 ? Subscription::Subscribed : Subscription::Failed;
-            it->second.error_id = error;
+        if (id.empty() && error) {
+            Log("event=subscription_unattributed_error error_id=", error);
+            return;
         }
-        Log("event=subscription_response instrument=", id, " error_id=", error);
+        if (it == status_.instruments.end() || !it->second.accepted_request ||
+            it->second.subscription == Subscription::Subscribed) return;
+        auto& value = it->second;
+        if (!error) {
+            value.subscription = Subscription::Subscribed;
+            value.error_id = 0;
+            value.retry_ms = 0;
+        } else if (value.subscription == Subscription::Pending && !value.ambiguous) {
+            Retry(value, error, SteadyMs());
+            if (PermanentSubscriptionError(error)) {
+                value.retry_ms = 0;
+                Log("event=subscription_rejected instrument=", id, " reason=",
+                    error == 9 ? "permission_denied" : error == 16 ? "instrument_not_found" : "instrument_not_trading");
+            }
+        }
+        Log("event=subscription_response instrument=", id, " error_id=", error,
+            " attempt=", value.attempts, " ambiguous=", value.ambiguous,
+            " state=", SubscriptionName(value.subscription));
     });
 }
 
@@ -97,7 +133,7 @@ void CtpSession::Pump(std::int64_t now_ms) {
     std::vector<std::string> subscriptions;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!status_.connected) return;
+        if (fenced_ || !status_.connected) return;
         connection = status_.connections;
         if (!status_.logged_in) {
             if (login_pending_ && now_ms >= login_deadline_ms_) {
@@ -111,21 +147,34 @@ void CtpSession::Pump(std::int64_t now_ms) {
                 login_deadline_ms_ = now_ms + config_.connect_timeout_seconds * 1000;
             }
         } else {
-            for (auto& item : status_.instruments) {
-                auto& value = item.second;
-                if (value.subscription == Subscription::Pending && now_ms >= value.deadline_ms) {
-                    value.subscription = Subscription::Failed;
-                    value.error_id = -1;
-                    Log("event=subscription_timeout instrument=", item.first);
-                }
-                if (now_ms >= next_subscription_ms_ && value.subscription == Subscription::NotSent &&
-                    subscriptions.size() < static_cast<std::size_t>(config_.subscription_batch_size)) {
-                    subscriptions.push_back(item.first);
-                    value.subscription = Subscription::Pending;
-                    value.deadline_ms = now_ms + config_.connect_timeout_seconds * 1000;
+            if (now_ms >= next_expiry_check_ms_) {
+                next_expiry_check_ms_ = now_ms + 100;
+                for (auto& item : status_.instruments) {
+                    auto& value = item.second;
+                    if (value.subscription == Subscription::Pending && now_ms >= value.deadline_ms) {
+                        value.ambiguous = true;
+                        Retry(value, kSubscriptionTimeout, now_ms);
+                        Log("event=subscription_timeout instrument=", item.first, " attempt=", value.attempts);
+                    }
                 }
             }
-            if (!subscriptions.empty()) next_subscription_ms_ = now_ms + 1000;
+            if (now_ms >= next_subscription_ms_) {
+                for (const auto state : {Subscription::NotSent, Subscription::Failed}) {
+                    for (auto& item : status_.instruments) {
+                        if (subscriptions.size() >= static_cast<std::size_t>(config_.subscription_batch_size)) break;
+                        auto& value = item.second;
+                        if (value.subscription != state || (state == Subscription::Failed &&
+                            (!value.retry_ms || now_ms < value.retry_ms))) continue;
+                        subscriptions.push_back(item.first);
+                        value.subscription = Subscription::Pending;
+                        value.ambiguous |= value.accepted_request;
+                        value.accepted_request = true;
+                        value.deadline_ms = now_ms + config_.connect_timeout_seconds * 1000;
+                        ++value.attempts;
+                    }
+                }
+                next_subscription_ms_ = now_ms + (subscriptions.empty() ? 100 : 1000);
+            }
         }
     }
     if (login_id) {
@@ -153,8 +202,8 @@ void CtpSession::Pump(std::int64_t now_ms) {
                 for (const auto& id : subscriptions) {
                     auto& value = status_.instruments.at(id);
                     if (value.subscription == Subscription::Pending) {
-                        value.subscription = Subscription::NotSent;
-                        value.error_id = result;
+                        if (!value.ambiguous) value.accepted_request = false;
+                        Retry(value, result, now_ms);
                     }
                 }
                 next_subscription_ms_ = now_ms + config_.retry_interval_seconds * 1000;

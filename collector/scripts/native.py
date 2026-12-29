@@ -79,7 +79,7 @@ def install():
         for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy') if k in os.environ)
     # Preserve the Collector's existing public-network environment.
     definitions[SERVICES[0]] += proxies
-    definitions[PREFIX + 'universe.service'] = ('[Unit]\nDescription=Refresh CFFEX and SHFE AU/AG public contract universe\n'
+    definitions[PREFIX + 'universe.service'] = ('[Unit]\nDescription=Refresh CFFEX equity index contract universe\n'
         '[Service]\nType=oneshot\nTimeoutStartSec=600\nSuccessExitStatus=2\n' + proxies
         + f'ExecStart={updater} --scheduled --restart-service {SERVICES[0]}\n')
     for name in SERVICES:

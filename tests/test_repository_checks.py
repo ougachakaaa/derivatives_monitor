@@ -110,6 +110,7 @@ class RepositoryChecksTest(unittest.TestCase):
     def test_packaging_policy_is_deny_first_and_owner_local(self):
         for service in ('collector', 'query', 'dashboard'):
             self.write(f'{service}/Dockerfile.dockerignore', f'**\n!{service}/\n!{service}/main.py\n')
+        self.write('collector/scripts/Dockerfile.dockerignore', '**\n!collector/scripts/universe.py\n')
         self.assertEqual(packaging_policy_errors(self.root), [])
         self.write('query/Dockerfile.dockerignore', '**\n!query/main.py\n!docs/private.txt\n')
         self.assertTrue(any('crosses owner boundary' in error

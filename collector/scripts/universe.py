@@ -25,13 +25,12 @@ from zoneinfo import ZoneInfo
 
 # Reference calendar is a pure stdlib Data Provider module; this helper does not start Query.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from data_provider.market_calendar import sessions
+from data_provider.market_calendar import (CFFEX_PRODUCTS, INDEX_OPTIONS, INDEX_PRODUCTS,
+                                         SHFE_PRODUCTS, cffex_listing_day, cffex_month_expiry, sessions)
 
 ZONE = ZoneInfo('Asia/Shanghai')
-CFFEX_PRODUCTS = ('IF', 'IH', 'IC', 'IM', 'TS', 'TF', 'T', 'TL', 'IO', 'HO', 'MO')
-SHFE_PRODUCTS = ('AU', 'AG')
 PRODUCTS = CFFEX_PRODUCTS + SHFE_PRODUCTS
-OPTIONS = ('IO', 'HO', 'MO')
+OPTIONS = INDEX_OPTIONS
 CONTRACT = re.compile(r'^(IF|IH|IC|IM|TS|TF|TL|T|IO|HO|MO|au|ag)(\d{2}(?:0[1-9]|1[0-2]))(?:-([CP])-(\d+(?:\.\d+)?))?$')
 # SHA-256 of the whitespace-free ordered (type, name, DDL) concatenation from Raw Boundary.
 RUNTIME_SCHEMA_FINGERPRINT = '8fb54c462453fc5b4319604b289472fa6e6265fcadc94778cb9d69292e1d53e5'
@@ -48,11 +47,11 @@ def runtime_schema_fingerprint(db):
 
 def contract(code, expiry=None):
     match = CONTRACT.fullmatch(code)
-    if not match:
+    if len(code) > 80 or not match:
         raise ValueError('invalid supported contract: ' + code)
     product, month, side, strike = match.groups()
     product = product.upper()
-    if (product in OPTIONS) != bool(side):
+    if (product in OPTIONS) != bool(side) or (strike and float(strike) <= 0):
         raise ValueError('contract type mismatch: ' + code)
     return dict(id=code, exchange='SHFE' if product in SHFE_PRODUCTS else 'CFFEX',
                 product=product, month=month, side=side, strike=strike, expiry=expiry)
@@ -72,14 +71,17 @@ def check_chain(rows):
         for row in rows:
             pairs.setdefault((row['month'], row['strike']), set()).add(row['side'])
         if any(sides != {'C', 'P'} for sides in pairs.values()):
-            raise ValueError('incomplete call/put pairs')
+            raise ValueError('incomplete call/put pairs: ' + ','.join(
+                f'{month}/{strike}/{"".join(sorted(sides))}' for (month, strike), sides in sorted(pairs.items())
+                if sides != {'C', 'P'})[:600])
     return sorted({r['id']: r for r in rows}.values(), key=lambda r: r['id'])
 
 
-def parse_cffex(raw, requested_day):
+def parse_cffex(raw, requested_day, scope=CFFEX_PRODUCTS, diagnostics=None):
     root = ET.fromstring(raw)
-    groups = {p: [] for p in CFFEX_PRODUCTS}
+    groups = {p: [] for p in scope}
     errors = {}
+    seen = {}
     for node in root.findall('INDEX'):
         product = (node.findtext('PRODUCT_ID') or '').strip()
         if product not in groups:
@@ -89,14 +91,25 @@ def parse_cffex(raw, requested_day):
             if value('TRADING_DAY') != requested_day:
                 raise ValueError('wrong source date')
             expiry = value('END_TRADING_DAY')
-            if day(value('OPEN_DATE')) > day(requested_day) or day(expiry) < day(requested_day):
+            listed = value('OPEN_DATE')
+            if day(listed) > day(expiry):
+                raise ValueError('listing is after expiry')
+            if day(listed) > day(requested_day) or day(expiry) < day(requested_day):
                 continue
             row = contract(value('INSTRUMENT_ID'), expiry)
             if row['product'] != product or row['month'] != value('INSTRUMENT_MONTH'):
                 raise ValueError('product/month mismatch')
+            if scope == INDEX_PRODUCTS and expiry[2:6] != row['month']:
+                raise ValueError('expiry/month mismatch')
+            row['listed_on'] = listed
+            if row['id'] in seen and (scope == INDEX_PRODUCTS or seen[row['id']] != row):
+                raise ValueError('duplicate contract' if seen[row['id']] == row else 'conflicting contract metadata')
+            seen[row['id']] = row
             groups[product].append(row)
         except ValueError as error:
             errors[product] = str(error)
+            if diagnostics is not None:
+                diagnostics.setdefault(product, set()).add(value('INSTRUMENT_ID') or '<missing instrument>')
     result = {}
     for product, rows in groups.items():
         try:
@@ -105,6 +118,11 @@ def parse_cffex(raw, requested_day):
             result[product] = check_chain(rows)
         except ValueError as error:
             errors[product] = str(error)
+            if scope != INDEX_PRODUCTS or not rows:
+                continue
+            # Retain observed one-sided listings while exposing the missing side.
+            if str(error).startswith('incomplete call/put pairs'):
+                result[product] = sorted(rows, key=lambda row: row['id'])
     return result, errors
 
 
@@ -223,21 +241,27 @@ class Fetcher:
             atomic_json(self.directory / 'requests.json', self.requests)
 
 
-def discover(fetch, requested_day, shfe_day=True):
+def discover(fetch, requested_day, shfe_day=True, *, index_only=False):
     found, failures = {}, {}
     # A dated older official file remains useful, but never counts as current.
-    for offset in range(10):
+    for offset in range(4 if index_only else 10):
         source_day = (day(requested_day) - timedelta(days=offset)).strftime('%Y%m%d')
         url = f'http://www.cffex.com.cn/sj/jycs/{source_day[:6]}/{source_day[6:]}/index.xml'
         try:
-            products, errors = parse_cffex(fetch(url), source_day)
+            raw = fetch(url)
+            diagnostics = {}
+            products, errors = (parse_cffex(raw, source_day, INDEX_PRODUCTS, diagnostics) if index_only
+                                else parse_cffex(raw, source_day))
             failures.update(errors)
+            if index_only:
+                for product, codes in diagnostics.items():
+                    failures[f'{product}_anomalies'] = len(codes)
             for product, rows in products.items():
                 rows = [r for r in rows if r['expiry'] >= requested_day]
                 if rows and product not in found:
                     found[product] = dict(instruments=rows, source=url, data_date=source_day,
                         verified=source_day == requested_day, stale=source_day != requested_day,
-                        error='' if source_day == requested_day else 'using older official publication')
+                        anomalies=len(diagnostics.get(product, ())), error='' if source_day == requested_day else 'using older official publication')
             # Once a real publication exists, do not make nine more requests for a missing product.
             if products:
                 break
@@ -263,6 +287,8 @@ def discover(fetch, requested_day, shfe_day=True):
                 error='public chain only; not verified against current official listing')
         except Exception as error:
             failures[product] = str(error)
+    if index_only:
+        return found, failures
     # Independently fail SHFE products without erasing the CFFEX result.
     shfe_day = requested_day if shfe_day is True else shfe_day
     if shfe_day is None:
@@ -287,34 +313,116 @@ def discover(fetch, requested_day, shfe_day=True):
     return found, failures
 
 
-def merge(previous, found, failures, requested_day, dates=None):
+def still_valid(row, target_day):
+    if not target_day:
+        return True
+    if row.get('expiry'):
+        return row['expiry'] >= target_day
+    return row['month'] >= target_day[2:6]
+
+
+def index_months(requested_day, option, expiry):
+    current = day(requested_day)
+    first = current.year * 12 + current.month - 1
+    if expiry and expiry < requested_day:
+        first += 1
+    serials = list(range(first, first + (3 if option else 2)))
+    serial = serials[-1] + 1
+    while len(serials) < (6 if option else 4):
+        if (serial + 1) % 3 == 0:
+            serials.append(serial)
+        serial += 1
+    return {f'{serial // 12 % 100:02}{serial % 12 + 1:02}' for serial in serials}
+
+
+def chain_counts(rows):
+    months = {}
+    for row in rows:
+        month = months.setdefault(row['month'], {'listed': 0, 'strikes': {}})
+        month['listed'] += 1
+        if row['side']:
+            month['strikes'].setdefault(row['strike'], []).append(row['side'])
+    for month in months.values():
+        month['pairs'] = sum(set(sides) == {'C', 'P'} for sides in month['strikes'].values())
+        month['unpaired'] = sorted(strike for strike, sides in month['strikes'].items() if set(sides) != {'C', 'P'})
+    return months
+
+
+def merge(previous, found, failures, requested_day, dates=None, *, index_only=False):
     dates = dates or dict(CFFEX=requested_day, SHFE=requested_day)
     result = {}
-    for product in PRODUCTS:
+    for product in (INDEX_PRODUCTS if index_only else PRODUCTS):
         exchange = 'SHFE' if product in SHFE_PRODUCTS else 'CFFEX'
         target_day = dates[exchange]
         old = previous.get('products', {}).get(product, {})
         candidate = found.get(product)
+        old_rows = {r['id']: r for r in old.get('instruments', [])}
+        observed = set()
+        retained = []
         if candidate:
             candidate = dict(candidate)
-            rows = {r['id']: r for r in candidate['instruments']}
+            rows = {r['id']: r for r in candidate['instruments'] if not index_only or still_valid(r, target_day)}
+            observed = set(rows)
+            for code, row in rows.items():
+                if not row.get('expiry') and old_rows.get(code, {}).get('expiry'):
+                    row = rows[code] = dict(row, expiry=old_rows[code]['expiry'])
+            if index_only:
+                rows = {code: row for code, row in rows.items() if still_valid(row, target_day)}
+                observed = set(rows)
             # Do not silently delete still-live contracts after truncated source responses.
             retained = [r for r in old.get('instruments', []) if r['id'] not in rows
-                and (not target_day or not r.get('expiry') or r['expiry'] >= target_day)]
+                and (still_valid(r, target_day) if index_only else
+                     not target_day or not r.get('expiry') or r['expiry'] >= target_day)]
             if retained:
                 rows.update({r['id']: r for r in retained})
                 candidate.update(verified=False, stale=True, error='retained previously discovered unexpired contracts missing from source')
-            candidate['discovered_count'] = len(candidate['instruments'])
-            candidate['discovered_ids'] = [r['id'] for r in candidate['instruments']]
+            candidate['discovered_count'] = len(observed)
+            candidate['discovered_ids'] = sorted(observed)
             candidate['instruments'] = sorted(rows.values(), key=lambda r: r['id'])
             result[product] = candidate
         else:
-            result[product] = dict(old, instruments=old.get('instruments', []),
+            retained = [r for r in old_rows.values() if not index_only or still_valid(r, target_day)]
+            result[product] = dict(old, instruments=retained,
                 discovered_count=0, discovered_ids=[], verified=False, stale=True,
                 error=failures.get(product, failures.get(exchange, 'no product listing available')))
         result[product].update(exchange=exchange, requested_day=target_day)
+        if index_only:
+            entry = result[product]
+            active = {row['id'] for row in entry['instruments']}
+            month_counts = chain_counts(entry['instruments'])
+            recent = target_day[2:6] if target_day else None
+            expires = max((row['expiry'] for row in old_rows.values()
+                           if row['month'] == recent and row.get('expiry')), default=None)
+            if target_day and expires is None:
+                expires = cffex_month_expiry(target_day)
+            missing_months = sorted(index_months(target_day, product in OPTIONS, expires) - {
+                row['month'] for row in entry['instruments'] if row['id'] in observed}) if target_day else []
+            official = bool(candidate and candidate.get('verified') and candidate.get('data_date') == target_day)
+            source_error = failures.get(product)
+            state = 'unknown'
+            if missing_months or retained or source_error or any(m['unpaired'] for m in month_counts.values()):
+                state = 'partial'
+            if not observed:
+                state = 'retained' if active else 'unknown'
+            elif state != 'partial' and not official:
+                state = 'stale' if candidate.get('data_date') else 'unconfirmed'
+            # Pairing and continuity detect omissions but do not prove a complete exchange chain.
+            entry.update(verified=official, completeness=state, months=month_counts,
+                         stale=not official or bool(retained) or bool(missing_months) or bool(source_error),
+                         missing_months=missing_months, added=len(active - old_rows.keys()),
+                         removed=len(old_rows.keys() - active), retained=len(retained),
+                         anomalies=failures.get(f'{product}_anomalies', 0), source_error=source_error)
+            if state == 'unknown' and official:
+                if product not in OPTIONS and len(month_counts) == 4 and all(
+                        month['listed'] == 1 for month in month_counts.values()):
+                    entry['completeness'] = 'complete'
+                else:
+                    entry['error'] = 'official publication read; exhaustive chain count unavailable'
+
     return dict(schema_version=1, updated_us=time.time_ns() // 1000, requested_day=requested_day,
-        requested_days=dates, complete=all(p.get('verified') and not p.get('stale') for p in result.values()), products=result)
+        requested_days=dates, scope='cffex-index' if index_only else 'legacy',
+        complete=all(p.get('verified') and not p.get('stale')
+                     and (not index_only or p.get('completeness') == 'complete') for p in result.values()), products=result)
 
 
 def publish(directory, manifest, restart=None, run=subprocess.run):
@@ -331,7 +439,9 @@ def publish(directory, manifest, restart=None, run=subprocess.run):
     changed = previous != content
     generation = universe / 'generations' / uuid.uuid4().hex
     generation.mkdir(parents=True)
+    manifest['generation'] = generation.name
     (generation / 'instruments.txt').write_text(content)
+    (generation / 'scope').write_text(manifest.get('scope', 'legacy') + '\n')
     atomic_json(generation / 'manifest.json', manifest)
     temporary = universe / ('current-' + uuid.uuid4().hex)
     temporary.symlink_to(generation.relative_to(universe), target_is_directory=True)
@@ -367,39 +477,82 @@ def publish(directory, manifest, restart=None, run=subprocess.run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-dir', type=Path, required=True)
-    parser.add_argument('--date', help='explicit publication trading day for both exchanges (YYYYMMDD)')
+    parser.add_argument('--date', help='explicit publication trading day (YYYYMMDD)')
+    parser.add_argument('--legacy-scope', action='store_true', help='include historical bond and SHFE products')
+    parser.add_argument('--watch', action='store_true', help='maintain the independent Docker universe')
     parser.add_argument('--restart-service')
     parser.add_argument('--scheduled', action='store_true', help='skip retries after a complete refresh today')
     parser.add_argument('--if-needed', action='store_true', help='skip an already attempted startup refresh today')
     args = parser.parse_args()
-    dates = requested_dates(args.date)
-    args.date = dates['CFFEX']
+    if args.watch:
+        return watch(args)
+    return refresh(args, allow_wait=True)
+
+
+def read_metadata(path):
+    try:
+        value = json.loads(path.read_text())
+        if isinstance(value, dict):
+            return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        pass
+    print(f'universe metadata unreadable: {path.name}', file=sys.stderr, flush=True)
+    return {}
+
+
+def refresh(args, *, allow_wait=False):
+    index_only = not args.legacy_scope
+    dates = (dict(CFFEX=args.date or cffex_listing_day()) if index_only else requested_dates(args.date))
     args.data_dir.mkdir(parents=True, exist_ok=True)
     with (args.data_dir / '.universe.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if allow_wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 3
         status_path = args.data_dir / '.universe-status.json'
         previous_path = args.data_dir / 'universe/current/manifest.json'
-        previous = json.loads(previous_path.read_text()) if previous_path.exists() else {}
-        status = json.loads(status_path.read_text()) if status_path.exists() else {}
-        if (args.if_needed or (args.scheduled and status.get('complete'))) and status.get('requested_days') == dates and previous:
+        previous = read_metadata(previous_path)
+        status = read_metadata(status_path)
+        if (args.if_needed or (args.scheduled and (status.get('complete') or status.get('source_current')))) and status.get('requested_days') == dates and previous:
             return 0
         attempt = datetime.now(ZONE).strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8]
         fetch = Fetcher(args.data_dir / 'universe/raw' / attempt)
         try:
-            found, failures = discover(fetch, args.date, dates['SHFE'])
-            manifest = merge(previous, found, failures, args.date, dates)
+            if dates['CFFEX'] is None:
+                found, failures = {}, {'CFFEX': 'calendar unavailable'}
+            elif index_only:
+                found, failures = discover(fetch, dates['CFFEX'], index_only=True)
+            else:
+                found, failures = discover(fetch, dates['CFFEX'], dates['SHFE'])
+            manifest = merge(previous, found, failures, dates['CFFEX'], dates, index_only=index_only)
             manifest['evidence'] = str(fetch.directory.relative_to(args.data_dir))
             changed, count = publish(args.data_dir, manifest, args.restart_service)
-            status = dict(requested_day=args.date, requested_days=dates, updated_us=time.time_ns() // 1000,
-                complete=manifest['complete'], changed=changed, count=count, error='', evidence=manifest['evidence'])
+            status = dict(requested_day=dates['CFFEX'], requested_days=dates, updated_us=time.time_ns() // 1000,
+                complete=manifest['complete'], changed=changed, count=count, generation=manifest['generation'],
+                source_current=all(p.get('verified') and not p.get('stale') for p in manifest['products'].values()), error='', evidence=manifest['evidence'])
             print(json.dumps(status, ensure_ascii=False), flush=True)
             atomic_json(status_path, status)
-            return 0 if manifest['complete'] else 2
+            return 0 if manifest['complete'] or (index_only and status['source_current']) else 2
         except Exception as error:
-            atomic_json(status_path, dict(requested_day=args.date, requested_days=dates, updated_us=time.time_ns() // 1000,
+            atomic_json(status_path, dict(requested_day=dates['CFFEX'], requested_days=dates, updated_us=time.time_ns() // 1000,
                 complete=False, error=str(error), evidence=str(fetch.directory.relative_to(args.data_dir))))
             print('universe update failed: ' + str(error), file=sys.stderr)
             return 1
+
+
+def watch(args):
+    last_slot = None
+    while True:
+        now = datetime.now(ZONE)
+        requested = cffex_listing_day(now)
+        slot = (requested, sum(now.strftime('%H:%M') >= cutoff for cutoff in ('08:45', '09:00', '09:15')))
+        if (last_slot is None or (requested and requested == now.strftime('%Y%m%d') and slot != last_slot)
+                or (requested is None and last_slot[0] is not None)):
+            if refresh(args) != 3:
+                last_slot = slot
+        time.sleep(15)
 
 
 if __name__ == '__main__':

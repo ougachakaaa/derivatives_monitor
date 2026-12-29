@@ -17,7 +17,12 @@ std::string Control() {
 }
 
 void UseCurrentEventTime(CThostFtdcDepthMarketDataField& tick, const char* trading_day, int step) {
-    const auto now = std::time(nullptr) + 8 * 60 * 60;
+    const auto wall = std::chrono::system_clock::now().time_since_epoch();
+    static const auto wall_anchor = wall;
+    static const auto steady_anchor = std::chrono::steady_clock::now();
+    const auto event_time = step < 0 ? wall_anchor + (std::chrono::steady_clock::now() - steady_anchor) : wall;
+    const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(event_time).count();
+    const auto now = static_cast<std::time_t>(micros / 1'000'000) + 8 * 60 * 60;
     std::tm local{};
     gmtime_r(&now, &local);
     char action_day[9] = {}, clock[9] = {};
@@ -26,8 +31,11 @@ void UseCurrentEventTime(CThostFtdcDepthMarketDataField& tick, const char* tradi
     ctp::CopyField(tick.TradingDay, trading_day && *trading_day ? trading_day : action_day);
     ctp::CopyField(tick.ActionDay, action_day);
     ctp::CopyField(tick.UpdateTime, clock);
-    tick.UpdateMillisec = (step * 50) % 1000;
+    tick.UpdateMillisec = step < 0 ? static_cast<int>((micros / 1000) % 1000) : (step * 50) % 1000;
 }
+
+std::atomic<unsigned> normal_instances{0};
+std::atomic<int> scale_volume{0};
 
 class StreamingApi final : public FakeApi {
 public:
@@ -38,7 +46,8 @@ public:
     }
     void Init() override {
         running_ = true;
-        worker_ = std::thread([&] {
+        const bool first = normal_instances++ == 0;
+        worker_ = std::thread([&, first] {
             for (int step = 0; running_; ++step) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -50,12 +59,15 @@ public:
                             if (control != previous_control_) {
                                 if (!previous_control_.empty()) spi->OnFrontDisconnected(0x1001);
                                 subscribed = false;
+                                targets_.clear();
                                 if (control != "disconnect") spi->OnFrontConnected();
                                 previous_control_ = control;
                             }
+                        } else if (scale_) {
+                            if (step == 0) spi->OnFrontConnected();
                         } else {
-                            if (step == 0 || step == 12) spi->OnFrontConnected();
-                            if (step == 10) { subscribed = false; spi->OnFrontDisconnected(0x1001); }
+                            if (step == 0) spi->OnFrontConnected();
+                            if (first && step == 36) { subscribed = false; spi->OnFrontDisconnected(0x1001); }
                         }
                         if (subscribed) {
                             if (night_) {
@@ -72,8 +84,19 @@ public:
                                     tick.Volume = step;
                                     spi->OnRtnDepthMarketData(&tick);
                                 }
+                            } else if (scale_) {
+                                if (step % 10 == 0) {
+                                    auto tick = Tick();
+                                    UseCurrentEventTime(tick, nullptr, -1);
+                                    tick.Volume = ++scale_volume;
+                                    tick.Turnover = tick.Volume * 100.0;
+                                    for (const auto& id : targets_) {
+                                        ctp::CopyField(tick.InstrumentID, id);
+                                        spi->OnRtnDepthMarketData(&tick);
+                                    }
+                                }
                             } else {
-                                const char* day = step < 20 ? std::getenv("DM_TEST_DAY1") : std::getenv("DM_TEST_DAY2");
+                                const char* day = first ? std::getenv("DM_TEST_DAY1") : std::getenv("DM_TEST_DAY2");
                                 auto tick = Tick();
                                 UseCurrentEventTime(tick, day, step);
                                 tick.Volume = step;
@@ -100,7 +123,14 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (control == "subscription-failed") return 7;
-            for (int i = 0; i < count; ++i) { targets_.insert(ids[i]); SubscriptionReply(ids[i]); }
+            for (int i = 0; i < count; ++i) {
+                if (scale_ && i == 0 && transient_.insert(ids[i]).second) {
+                    SubscriptionReply(ids[i], 90);
+                    continue;
+                }
+                targets_.insert(ids[i]);
+                SubscriptionReply(ids[i]);
+            }
             subscribed = true;
         }
         if (control == "stall") {
@@ -113,7 +143,8 @@ public:
 private:
     const bool no_front_ = std::getenv("DM_TEST_SCENARIO") && std::string(std::getenv("DM_TEST_SCENARIO")) == "no-front";
     const bool night_ = std::getenv("DM_TEST_SCENARIO") && std::string(std::getenv("DM_TEST_SCENARIO")) == "shfe-night";
-    std::set<std::string> targets_;
+    const bool scale_ = std::getenv("DM_TEST_SCENARIO") && std::string(std::getenv("DM_TEST_SCENARIO")) == "wp2-scale";
+    std::set<std::string> targets_, transient_;
     std::string previous_control_;
     std::mutex mutex_;
     std::atomic<bool> running_{false};

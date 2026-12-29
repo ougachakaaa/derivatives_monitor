@@ -13,6 +13,19 @@ class CalendarTest(unittest.TestCase):
     def result(self, at, exchange='SHFE', product='AU'):
         return sessions(at, exchange, product)['markets'][0]
 
+    def test_reviewed_2027_cross_year_and_cffex_only(self):
+        # TEST DOUBLE clock against the reviewed reference calendar.
+        from data_provider.market_calendar import sessions
+
+        def market(at, exchange='CFFEX', product='IF'):
+            return sessions(at, exchange, product)['markets'][0]
+        self.assertEqual(market('2026-12-31T16:00:00+08:00')['trading_day'], '20270104')
+        self.assertEqual(market('2027-01-01T10:00:00+08:00')['session_state'], 'CLOSED')
+        self.assertEqual(market('2027-01-04T12:00:00+08:00')['session_state'], 'BREAK')
+        self.assertEqual(market('2027-02-08T10:00:00+08:00')['trading_day'], '20270215')
+        self.assertEqual(market('2027-05-08T10:00:00+08:00')['session_state'], 'CLOSED')
+        self.assertEqual(market('2027-01-04T10:00:00+08:00', 'SHFE', 'AU')['session_state'], 'UNKNOWN')
+
     def test_metal_day_boundaries(self):
         for stamp, state, phase in [('08:54:59','CLOSED',None),('08:55:00','OPEN','AUCTION'),
                 ('09:00:00','OPEN','CONTINUOUS'),('10:14:59','OPEN','CONTINUOUS'),

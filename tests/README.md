@@ -36,6 +36,14 @@ python3 tests/run.py docker
 
 `native-recovery` 需要数分钟，真实 systemd 验证的 TEST DOUBLE 配置、unit、日志、Runtime/Market 数据和 `evidence.json` 保存在 `artifacts/native-recovery/<id>/`，路径记录在对应 step 日志。用 monotonic clock 核对恢复时间；结束、失败或中断均清理本次 unit，保留隔离数据证据。缺少 user manager 明确为 `NOT_RUN`；本 profile 不证明真实 CTP 或 Docker 自动恢复。
 
+WP2 的 Compose 规模验收使用已构建的正式镜像和 Collector 测试共享库：
+
+```bash
+python3 -m tests.wp2_scale --fake-md collector/build/Release/libfake_md.so
+```
+
+运行 100、1,200、2,000 合约的 TEST DOUBLE，写入隔离目录，逐档启停并报告订阅、回调、写入和资源数据。WP2 的 Windows Edge 换月检查使用正在运行的 Dashboard 和已安装前端依赖，从 Windows 执行 `node dashboard/tests/rollover.mjs`。
+
 ## Ownership
 
 - `collector/tests/`：Collector runtime、配置、SDK、存储、部署替身与容器生命周期。

@@ -4,7 +4,8 @@
 
 | 当前交付范围 | 工程与运行事实 | 待验或待实现 |
 |---|---|---|
-| WSL 三服务部署 | Compose 提供 Collector、Query、Dashboard；运行目录与端口可独立于原生服务。Windows 浏览器、真 Docker Engine、空闲及 TEST DOUBLE 证据按部署版本留在 [WP1](https://github.com/ougachakaaa/derivatives_monitor/issues/2) | 真实 CTP 行情和目标低配环境的容量 |
+| WSL Docker 部署 | Compose 提供 Collector、Query、Dashboard 和独立 Universe 服务；运行目录与端口可独立于原生服务。Windows 浏览器、真 Docker Engine、空闲及 TEST DOUBLE 证据按部署版本留在 [WP1](https://github.com/ougachakaaa/derivatives_monitor/issues/2) | 真实 CTP 行情和目标低配环境的容量 |
+| CTP 股指全合约 | 正式范围按 [MVP](mvp.md)；[WP2](https://github.com/ougachakaaa/derivatives_monitor/issues/3) 记录官方清单、实际目标、实盘登录与订阅回执，分别给出自动刷新与 TEST DOUBLE 验证 | 盘中真实回调、15 秒 Bar 持续落盘和全链独立完整性依据 |
 | 股指全量采集 | Collector 已实现 CTP MdApi 与 15 秒 Market Bar，原生工具可发布清单 | 七个股指品种全挂牌清单、自动刷新、实际订阅和进数验证 |
 | 股票、监控和导出 | 现有页面提供单月 Skew 汇报与诊断，Query 可读取 Runtime 现态 | TickFlow 样本、双行情源监控工作台、归档下载及回读 |
 | Raw v2 下游读取 | Collector 提交 v2 `market_bars`；Query 可发现日库，现行 `/api/summary` 和 `/api/snapshots` 仍通过 Data Provider 的 v1 schema 校验 | [WP5](https://github.com/ougachakaaa/derivatives_monitor/issues/6) 对齐 [HTTP 契约](contracts/read-path.md) 的 `/api/market-bars`，迁移汇总、Market Frame 和 Skew provenance，并验证 Dashboard 诊断读取 |

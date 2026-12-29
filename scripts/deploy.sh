@@ -29,7 +29,7 @@ temp_config=''
 trap 'if [[ -n "$temp_config" ]]; then rm -f -- "$temp_config"; fi' EXIT
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'Usage: %s {up|logs|status|stop|verify YYYYMMDD}\n' "$0"; }
+usage() { printf 'Usage: %s {up|logs|status|stop|refresh-universe|verify YYYYMMDD}\n' "$0"; }
 compose() { docker compose --project-name "$project_name" --file "$COMPOSE_FILE" "$@"; }
 
 check_docker() {
@@ -58,7 +58,7 @@ ini_value() {
 create_config() {
     [[ ! -e "$config_path" && ! -L "$config_path" ]] || return 0
     [[ -t 0 ]] || die '首次部署需要交互终端填写配置；也可预先创建 collector/config.ini。'
-    local default_front default_broker front broker user password instruments
+    local default_front default_broker front broker user password
     default_front=$(ini_value FrontMdAddr "$default_collector_dir/config.example.ini")
     default_broker=$(ini_value BrokerID "$default_collector_dir/config.example.ini")
     printf '首次配置：请填写已确认的行情接入信息，账号可留空。\n' >&2
@@ -67,14 +67,12 @@ create_config() {
     read -r -p 'UserID（可留空）: ' user
     read -r -s -p 'Password（隐藏输入，可留空）: ' password
     printf '\n' >&2
-    read -r -p 'Instruments（精确代码，逗号分隔，必填）: ' instruments
-    [[ -n "${instruments//[[:space:]]/}" ]] || die '合约列表不能为空。'
     # Publish atomically without replacing a configuration created by another process.
     temp_config=$(mktemp "$COLLECTOR_DIR/.config-XXXXXX")
     chmod 600 "$temp_config"
     {
         printf '[config]\nFrontMdAddr=%s\nBrokerID=%s\nUserID=%s\nPassword=%s\n' "${front:-$default_front}" "${broker:-$default_broker}" "$user" "$password"
-        printf 'UserProductInfo=DM-Linux\nInstruments=%s\n' "$instruments"
+        printf 'UserProductInfo=DM-Linux\nInstruments=\n'
         printf 'DataDirectory=data\nFlowPath=flow\nStatusIntervalSeconds=10\nConnectTimeoutSeconds=120\nRetryIntervalSeconds=5\nSubscriptionBatchSize=100\nRunSeconds=0\n'
     } > "$temp_config"
     unset password
@@ -105,7 +103,6 @@ check_config() {
         }
         END {
             if (values["FrontMdAddr"]=="") fail("FrontMdAddr is required")
-            if (values["Instruments"]=="" && values["InstrumentsFile"]=="") fail("Instruments or InstrumentsFile is required")
             if (values["DataDirectory"]!="" && values["DataDirectory"]!="data") fail("Docker requires DataDirectory=data")
             if (values["FlowPath"]!="" && values["FlowPath"]!="flow") fail("Docker requires FlowPath=flow")
             if (values["RunSeconds"]!="" && values["RunSeconds"]!="0") fail("Docker requires RunSeconds=0")
@@ -118,7 +115,7 @@ check_existing_checkout() {
     local cid runtime_dir service project_files
     # Docker Desktop can represent WSL mounts with an internal path. Use the Compose
     # project config label to identify the checkout instead of comparing mount sources.
-    for service in collector query dashboard; do
+    for service in collector query dashboard universe; do
         cid=$(compose ps --all --quiet "$service")
         [[ -n "$cid" ]] || continue
         project_files=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid")
@@ -151,7 +148,7 @@ preflight() {
         --mount "type=bind,src=$COLLECTOR_DIR/data,dst=/app/data" \
         --mount "type=bind,src=$COLLECTOR_DIR/flow,dst=/app/flow" \
         --entrypoint /bin/sh "$image_name" -ec '
-            /opt/collector/data_collector --config /app/config.ini --check-config
+            /opt/collector/data_collector --config /app/config.ini --managed-universe --check-config
             for directory in /app/data /app/flow; do
                 probe=$(mktemp "$directory/.deploy-write-XXXXXX") || exit 1
                 rm -f "$probe"
@@ -172,7 +169,7 @@ preflight() {
 
 status() {
     local cid service
-    for service in collector query dashboard; do
+    for service in collector query dashboard universe; do
         cid=$(compose ps --all --quiet "$service")
         if [[ -z "$cid" ]]; then printf '%s: 尚未部署。\n' "$service"; continue; fi
         printf '%s: ' "$service"
@@ -184,7 +181,7 @@ status() {
 [[ $# -ge 1 ]] || { usage >&2; exit 2; }
 command_name=$1; shift
 case "$command_name" in
-    up|logs|status|stop) [[ $# -eq 0 ]] || { usage >&2; exit 2; } ;;
+    up|logs|status|stop|refresh-universe) [[ $# -eq 0 ]] || { usage >&2; exit 2; } ;;
     verify) [[ $# -eq 1 && "$1" =~ ^[0-9]{8}$ ]] || { usage >&2; exit 2; } ;;
     --help|-h|help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
@@ -203,20 +200,23 @@ case "$command_name" in
     up)
         create_config
         check_config
-        compose build collector query dashboard
+        compose build collector query dashboard universe
         preflight
-        compose up --detach --no-build --pull never collector query dashboard
-        printf '已启动三服务，行情状态请单独核对。\n'
+        compose up --detach --no-build --pull never collector query dashboard universe
+        printf '已启动采集、清单维护和查询服务，行情状态请单独核对。\n'
         dashboard_address=$(compose port dashboard 8080)
         query_address=$(compose port query 8000)
         printf '看板：http://%s\nAPI：http://%s/docs\n' "$dashboard_address" "$query_address"
         status
         ;;
-    logs) compose logs --follow --tail 100 collector query dashboard ;;
+    logs) compose logs --follow --tail 100 collector query dashboard universe ;;
     status) status ;;
+    refresh-universe)
+        compose exec -T universe python collector/scripts/universe.py --data-dir /data
+        ;;
     stop)
-        compose stop --timeout 60 collector query dashboard
-        printf '三个服务已停止；配置、数据和 flow 保留。\n'
+        compose stop --timeout 60 collector query dashboard universe
+        printf '所有项目服务已停止；配置、数据和 flow 保留。\n'
         ;;
     verify)
         [[ -f "$COLLECTOR_DIR/data/$1.sqlite" ]] || die "运行目录中找不到日文件：data/$1.sqlite。"

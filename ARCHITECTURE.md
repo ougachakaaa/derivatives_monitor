@@ -34,7 +34,7 @@ flowchart LR
 | `analytics/` | 消费 Market Frame 与审核参考包，拥有数值核心、业务时间选择和 Market Indicator 计算 | Query 进程内源码模块；不直接读 Raw，不依赖 HTTP，不建立缓存或独立进程 |
 | `query/` | 通过 Analytics 计算并发布可重建 Market Indicator JSON，同时发布 Data Provider 的只读诊断 | HTTP adapter 与 composition boundary；不解释 SQLite、Calendar 或 Market Frame 内部规则 |
 | `dashboard/` | 构建独立 React 汇报页面；Docker 由 Nginx、原生 systemd 由 Vite 提供页面及 API 代理 | 只消费 JSON；不读 SQLite，不维护另一套指标公式 |
-| `compose.yaml` / `scripts/deploy.sh` | 组成和管理仓库级三服务 Docker runtime | 属于系统 integration layer；服务内部构建和运行输入仍由各模块拥有 |
+| `compose.yaml` / `scripts/deploy.sh` | 组成和管理 Collector、Query、Dashboard 和 Universe Docker 服务 | 属于系统 integration layer；服务内部构建和运行输入仍由各模块拥有 |
 | 根 `tests/` 与模块测试 | 根测试组织跨模块回归并记录证据；模块测试证明 owner 行为 | 不定义产品行为，也不进入生产数据路径 |
 
 ## 数据流与依赖方向
@@ -67,7 +67,7 @@ Collector Run 生命周期的 authority 位于 Runtime DB；Raw 日库的 runs �
 
 ## Runtime 与模块边界
 
-正式 runtime 由独立的 C++ Collector、Python Query/FastAPI 和 React Dashboard 组成。原生 systemd 通过 Vite 服务页面，Docker Compose 通过 Nginx 服务构建产物。两套部署入口共享上述组件边界，但具体进程、挂载、端口、构建输入和生命周期规则由 [Deployment Contract](docs/contracts/deployment.md)定义，实际命令见 [Operations](docs/operations.md)及模块 README。
+正式 runtime 由独立的 C++ Collector、Python Query/FastAPI 和 React Dashboard 组成。原生 systemd 通过 Vite 服务页面，Docker Compose 通过 Nginx 服务构建产物。Docker 的 Universe 服务独立维护清单，原生部署由对应的用户定时服务运行工具。两套部署入口共享上述组件边界，但具体进程、挂载、端口、构建输入和生命周期规则由 [Deployment Contract](docs/contracts/deployment.md)定义，实际命令见 [Operations](docs/operations.md)及模块 README。
 
 native Collector unit 由部署侧 Python 标准库包装器启动 C++ 子进程，包装器只读主循环 Runtime heartbeat 并终止失效进程，由 systemd 创建下一 Process。该监控属于部署层，不向 C++ 采集链路引入 Python 或 Query 依赖；身份、信号和恢复参数由 [Native 自动恢复契约](docs/contracts/deployment.md#native-heartbeat-recovery)拥有。
 

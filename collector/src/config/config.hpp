@@ -15,6 +15,20 @@ struct Config : ctp::Config {
     int subscription_batch_size = 100;
 };
 
+inline std::vector<std::string> ReadInstruments(const std::filesystem::path& file) {
+    std::ifstream input(file);
+    if (!input) throw std::runtime_error("cannot open InstrumentsFile: " + file.string());
+    std::vector<std::string> instruments;
+    std::string line;
+    while (std::getline(input, line)) {
+        line = ctp::Trim(line);
+        if (!line.empty() && line.front() != '#' && line.front() != ';') instruments.push_back(line);
+        if (instruments.size() > 10000) throw std::runtime_error("at most 10000 instrument lines supported");
+    }
+    if (input.bad()) throw std::runtime_error("cannot read InstrumentsFile");
+    return instruments;
+}
+
 inline Config LoadConfig(const std::filesystem::path& path, bool read_instruments_file = true) {
     static const std::set<std::string> allowed = {
         "FrontMdAddr", "BrokerID", "UserID", "Password", "UserProductInfo", "Instruments",
@@ -31,15 +45,7 @@ inline Config LoadConfig(const std::filesystem::path& path, bool read_instrument
     if (read_instruments_file && !values["InstrumentsFile"].empty()) {
         std::filesystem::path file = values["InstrumentsFile"];
         if (file.is_relative()) file = std::filesystem::absolute(path).parent_path() / file;
-        std::ifstream input(file);
-        if (!input) throw std::runtime_error("cannot open InstrumentsFile: " + file.string());
-        config.instruments.clear();
-        std::string line;
-        while (std::getline(input, line)) {
-            line = ctp::Trim(line);
-            if (!line.empty() && line.front() != '#' && line.front() != ';') config.instruments.push_back(line);
-        }
-        if (input.bad()) throw std::runtime_error("cannot read InstrumentsFile");
+        config.instruments = ReadInstruments(file);
     }
     config.data_directory = values["DataDirectory"].empty() ? "data" : values["DataDirectory"];
     if (config.data_directory.is_relative())
@@ -54,11 +60,11 @@ inline Config LoadConfig(const std::filesystem::path& path, bool read_instrument
     return config;
 }
 
-inline void ValidateConfig(Config& config) {
+inline void ValidateConfig(Config& config, bool allow_empty = false) {
     ctp::ValidateConfig(config);
     if (config.connect_timeout_seconds <= 0 || config.connect_timeout_seconds > 3600)
         throw std::runtime_error("ConnectTimeoutSeconds must be in 1..3600");
-    if (config.instruments.empty()) throw std::runtime_error("Instruments must not be empty");
+    if (!allow_empty && config.instruments.empty()) throw std::runtime_error("Instruments must not be empty");
     for (const auto& id : config.instruments) {
         if (id.empty() || !std::all_of(id.begin(), id.end(), [](unsigned char c) {
                 return std::isalnum(c) || c == '-' || c == '_';

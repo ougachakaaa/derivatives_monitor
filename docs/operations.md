@@ -54,9 +54,9 @@ install -d -m 700 -- "$COLLECTOR_DIR"
 
 首次可交互建配置，或在运行目录准备权限为 `0600` 的 `config.ini`。复用原生配置时，先将需要的已发布合约清单复制到独立目录，确认 `InstrumentsFile` 以容器内配置所在位置解析，且位于已挂载的数据目录。保留原生 Market DB、Runtime DB 和 flow。部署脚本会报告实际宿主地址。Windows 浏览器用该地址打开页面，并核对 Dashboard 的 `/healthz`、同源 `/api/health`、Query 的 `/healthz` 与 `/docs`。管理同一 Docker 部署时保持相同目录和端口设置。
 
-更新前可将三服务当前镜像 ID 分别打上本地回滚标签，并留存当前 Compose 版本和配置。若更新后的服务有故障，先用部署入口停止本项目，再把保留的镜像标回 Compose 对应的三个 `derivatives-monitor-*:local` 标签。在配置与镜像兼容的前提下，使用当前 checkout 的 Compose 文件和相同目录、端口与 UID/GID 执行 `docker compose -p derivatives-monitor -f compose.yaml up -d --no-build --pull never`，然后复核健康、数据完整性与浏览器访问。运行前须导出 `COLLECTOR_DIR`、`COLLECTOR_UID=$(id -u)` 和 `COLLECTOR_GID=$(id -g)`，并先通过部署入口的 `status` 核对归属。遇到不兼容的持久库，停在故障排查并保留库、WAL 和 SHM。
+更新前可将各服务当前镜像 ID 分别打上本地回滚标签，并留存当前 Compose 版本和配置。若更新后的服务有故障，先用部署入口停止本项目，再把保留的镜像标回 Compose 对应的 `derivatives-monitor-*:local` 标签。在配置与镜像兼容的前提下，使用当前 checkout 的 Compose 文件和相同目录、端口与 UID/GID 执行 `docker compose -p derivatives-monitor -f compose.yaml up -d --no-build --pull never`，然后复核健康、数据完整性与浏览器访问。运行前须导出 `COLLECTOR_DIR`、`COLLECTOR_UID=$(id -u)` 和 `COLLECTOR_GID=$(id -g)`，并先通过部署入口的 `status` 核对归属。遇到不兼容的持久库，停在故障排查并保留库、WAL 和 SHM。
 
-`logs` 跟随三服务日志，`status` 查看三服务状态、重启次数和采集摘要，`stop` 正常停止并保留数据，`verify YYYYMMDD` 在隔离容器中只读检查指定交易日。不要同时运行 native Collector 和 Docker Collector 写同一数据目录。若需保留 Query/Dashboard 而只停止容器 Collector：
+`logs` 跟随项目各服务日志，`status` 查看项目各服务状态、重启次数和采集摘要，`stop` 正常停止并保留数据，`verify YYYYMMDD` 在隔离容器中只读检查指定交易日。不要同时运行 native Collector 和 Docker Collector 写同一数据目录。若需保留 Query/Dashboard 而只停止容器 Collector：
 
 ```bash
 docker stop --time 60 "$(docker ps -q --filter label=com.docker.compose.project=derivatives-monitor --filter label=com.docker.compose.service=collector)"
@@ -65,6 +65,18 @@ docker stop --time 60 "$(docker ps -q --filter label=com.docker.compose.project=
 恢复采集仍执行 `./scripts/deploy.sh up`。Compose、镜像输入、挂载和停止宽限的精确约束见 [Deployment Contract](contracts/deployment.md)。
 
 日常分别检查主循环心跳、连接/登录、逐合约订阅、最后 callback 接收/Bar 提交、源 TradingDay 和清单/日历版本；查看 `bar_commit` 与两次只读 Bar 行数/最近 bucket 和 event time 确认推进。市场 CLOSED/BREAK、不活跃合约无推送、订阅失败与进程健康是不同状态，计数与证据口径见 [Raw Boundary](contracts/raw-boundary.md#collector-运行诊断协议)，不要在它们之间直接互推。
+
+### 清单刷新与行情对账
+
+维护进程启动后补查清单，在已确认交易日内检查 08:45、09:00、09:15 盘前时点（北京时间）。手工刷新沿用同一运行目录及项目：
+
+```bash
+COLLECTOR_DIR="$HOME/.local/state/derivatives-monitor/wp1" DASHBOARD_PORT=8102 QUERY_PORT=8001 ./scripts/deploy.sh refresh-universe
+python3 -m data_provider.contract_coverage --data-dir "$HOME/.local/state/derivatives-monitor/wp1/data"
+python3 -m data_provider.contract_coverage --data-dir "$HOME/.local/state/derivatives-monitor/wp1/data" --day YYYYMMDD --since-us UTC_EPOCH_MICROSECONDS
+```
+
+将 `YYYYMMDD` 替换为 Collector 报告的原始 CTP 交易日，并选取需要检查的提交窗口。对比清单代次、目标集合、登录、回执、窗口内接收和实际提交。正式 Docker 由挂载目录内的 Universe 决定目标，配置 INI 路径及权限按 [Deployment Contract](contracts/deployment.md) 核对。若更新 INI 时替换了文件 inode，使用正式部署入口重新挂载并核对生效。
 
 ## 长期运行环境检查
 
@@ -107,8 +119,8 @@ QUERY_URL=http://127.0.0.1:8000 ./dev up dashboard --dashboard-port 8101
 
 ## 更新参考与软件
 
-- 原生 `update` 获取并发布公开清单，可能正常重启 Collector；不要把维护命令当成只读检查。具体失败、旧清单保留和发布判定见 [Universe Tool Contract](../collector/scripts/CONTRACT.md)，Docker/手工入口不自动提供相同的 universe 定时器。
-- 日历当前覆盖 2026，跨年前按[年历维护规则](../data_provider/calendars/README.md)审核并发布新版本；发布后的生效行为与 UNKNOWN 语义见 [Data Provider Contract](../data_provider/CONTRACT.md#data-provider-calendar-contract)及共享 [Market Session Contract](contracts/market-session.md#market-session-shared-contract)。
+- 原生 `update` 获取并发布公开清单，可能正常重启 Collector；不要把维护命令当成只读检查。具体失败、旧清单保留和发布判定见 [Universe Tool Contract](../collector/scripts/CONTRACT.md)，Docker 使用独立的 Universe 服务维护清单。
+- 日历当前覆盖 2026 CFFEX/SHFE 和 2027 CFFEX，跨年前按[年历维护规则](../data_provider/calendars/README.md)审核并发布新版本；发布后的生效行为与 UNKNOWN 语义见 [Data Provider Contract](../data_provider/CONTRACT.md#data-provider-calendar-contract)及共享 [Market Session Contract](contracts/market-session.md#market-session-shared-contract)。
 - 软件更新前保留版本、日志和数据。构建与配置预检成功后部署，使用正常 SIGTERM 提交已封口 Bar；当前未结束 bucket 不持久化。Bar 周期固定为 15 秒，不存在运行时采样周期配置。
 - 不删除运行依赖的 `collector/build/` 工具、不清理配置/data/flow；Raw、universe 原响应与 generations 暂不自动轮转，观察剩余磁盘并制定保留策略。磁盘故障时优先保留证据，不能删库换取“健康”。
 

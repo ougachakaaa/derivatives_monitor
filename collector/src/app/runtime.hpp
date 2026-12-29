@@ -4,6 +4,7 @@
 
 #include <csignal>
 #include <memory>
+#include <functional>
 
 namespace collector {
 
@@ -13,6 +14,7 @@ struct ReleaseApi {
 using ApiPtr = std::unique_ptr<CThostFtdcMdApi, ReleaseApi>;
 
 // Optional ownership injection is restricted to TEST DOUBLE executables.
-int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, ApiPtr api = {});
+int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, ApiPtr api = {},
+                 const std::function<bool()>& reload = {}, const std::string& generation = {});
 
 } // namespace collector

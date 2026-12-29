@@ -11,7 +11,7 @@ python3 collector/scripts/universe.py --data-dir collector/data
 python3 collector/scripts/universe.py --data-dir collector/data --date YYYYMMDD
 ```
 
-输出位于 `collector/data/universe/`，原生管理器使用 `current/instruments.txt`。查看全部参数用 `--help`；运行专用测试：
+默认发现七个 CFFEX 股指品种。历史范围复验可加 `--legacy-scope`。输出位于指定数据目录的 `universe/`，运行入口使用 `current/instruments.txt`。Docker 手工刷新使用 [部署入口](../../docs/operations.md#清单刷新与行情对账)。查看全部参数用 `--help`；运行专用测试：
 
 ```bash
 python3 -m unittest discover -s collector/tests -p 'test_universe.py' -v

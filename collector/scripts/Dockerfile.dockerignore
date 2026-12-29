@@ -1,0 +1,16 @@
+# Universe service: only the discovery tool and reviewed Calendar data.
+**
+!collector/
+collector/**
+!collector/scripts/
+collector/scripts/**
+!collector/scripts/Dockerfile
+!collector/scripts/Dockerfile.dockerignore
+!collector/scripts/universe.py
+!data_provider/
+data_provider/**
+!data_provider/market_calendar.py
+!data_provider/calendars/
+data_provider/calendars/**
+!data_provider/calendars/2026.json
+!data_provider/calendars/2027.json

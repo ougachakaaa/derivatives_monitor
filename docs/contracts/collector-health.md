@@ -134,3 +134,9 @@ Wall-clock 一次向前跨越多个 interval 时，不补中间窗口，丢弃�
 - 基本运行事实须能由 Runtime DB 与 Market DB 区分：运行观察中断、restart、CTP disconnected、login 未完成、subscription 不完整、session 正常但无行情，以及 Tick 到达但 Market persistence 未推进。日志用于进一步定位，不成为这些基本事实的唯一来源。
 - 单次观察的 session 状态不证明整个窗口状态未变，也不承诺捕获窗口内所有短暂断线；首次/末次不完整观察窗口不能冒充全窗覆盖。无 Market commit 的单个窗口本身不证明持久化故障，还须考虑合法 Tick、Bar 封口及允许提交周期。
 - 当前 Health 仍基于 `current_status + market calendar`。运行历史不是市场历史完整性证明，不以当前 healthy 追认过去完整；完整 Calendar 历史解释和未冻结项见 [Acceptance](../acceptance.md#collector-health-缺口)。
+
+## 正式股指覆盖诊断
+
+覆盖诊断将当前 Runtime 快照与原子发布的 `.collector-coverage.tsv` 对齐。后者记录 Run、载入代次、采样时间，以及逐代码最近有效 callback 的原始 CTP 交易日和接收时间。读取时核对 Run、快照时间和逐代码时间，缺失或错配时保留未知。精确 Bar 提交由只读日库对账，参见 [Operations](../operations.md#清单刷新与行情对账)。
+
+订阅重试在每个连接内限次退避。当前代次已提交代码的迟到成功可用于确认订阅，无法关联到重试的迟到错误不能撤销成功。断线后的新连接使用新的 MdApi/SPI 实例隔离旧回执。

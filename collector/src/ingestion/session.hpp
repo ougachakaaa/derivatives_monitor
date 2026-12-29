@@ -27,7 +27,9 @@ inline const char* SubscriptionName(Subscription value) {
 struct InstrumentStatus {
     Subscription subscription = Subscription::NotSent;
     int error_id = 0;
-    std::int64_t deadline_ms = 0, last_received_us = 0;
+    std::int64_t deadline_ms = 0, last_received_us = 0, retry_ms = 0;
+    unsigned attempts = 0;
+    bool accepted_request = false, ambiguous = false;
     std::uint64_t received = 0;
 };
 
@@ -45,8 +47,12 @@ struct RuntimeSnapshot {
 
 class CtpSession final : public CThostFtdcMdSpi {
 public:
-    CtpSession(CThostFtdcMdApi& api, const Config& config, AlignedBarAggregator& aggregator, std::string run_id)
-        : api_(api), config_(config), aggregator_(aggregator), run_id_(std::move(run_id)) {
+    CtpSession(CThostFtdcMdApi& api, const Config& config, AlignedBarAggregator& aggregator, std::string run_id,
+               bool fence_disconnect = false, std::uint64_t connections = 0, std::uint64_t disconnections = 0)
+        : api_(api), config_(config), aggregator_(aggregator), run_id_(std::move(run_id)),
+          fence_disconnect_(fence_disconnect) {
+        status_.connections = connections;
+        status_.disconnections = disconnections;
         for (const auto& id : config.instruments) status_.instruments.emplace(id, InstrumentStatus{});
     }
     void OnFrontConnected() override;
@@ -68,6 +74,7 @@ public:
         for (auto& item : status_.instruments) item.second = {};
     }
     bool HasLoggedIn() const { std::lock_guard<std::mutex> lock(mutex_); return status_.ever_logged_in; }
+    bool Fenced() const { return fenced_; }
     void CheckFailure() const {
         if (failed_) {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -75,6 +82,7 @@ public:
         }
     }
 private:
+    void Retry(InstrumentStatus& value, int error, std::int64_t now_ms);
     template<class F> void Callback(F&& function) noexcept {
         try { function(); }
         catch (const std::exception& error) {
@@ -90,11 +98,14 @@ private:
     const Config config_;
     AlignedBarAggregator& aggregator_;
     const std::string run_id_;
+    const bool fence_disconnect_;
+    std::atomic<bool> fenced_{false};
     mutable std::mutex mutex_;
     SessionStatus status_;
     bool login_pending_ = false;
     int request_id_ = 0, active_login_id_ = 0;
     std::int64_t login_deadline_ms_ = 0, next_login_ms_ = 0, next_subscription_ms_ = 0;
+    std::int64_t next_expiry_check_ms_ = 0;
     std::atomic<bool> failed_{false};
     std::string failure_;
 };

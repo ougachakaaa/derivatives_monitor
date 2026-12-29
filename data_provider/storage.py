@@ -66,6 +66,11 @@ class Store:
 
     @contextmanager
     def connect(self, day):
+        with self._validated_snapshot(day, schema_version=1) as db:
+            yield db
+
+    @contextmanager
+    def _validated_snapshot(self, day, *, schema_version):
         path = self.path(day)
         lock = None
         connection = None
@@ -96,9 +101,9 @@ class Store:
             deadline = time.monotonic() + 3
             connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             connection.execute("BEGIN")
-            if (connection.execute("PRAGMA user_version").fetchone()[0] != 1
+            if (connection.execute("PRAGMA user_version").fetchone()[0] != schema_version
                     or connection.execute("PRAGMA application_id").fetchone()[0] != 1145914161
-                    or [tuple(r) for r in connection.execute("SELECT singleton,trading_day,schema_version FROM dataset")] != [(1, day, 1)]):
+                    or [tuple(r) for r in connection.execute("SELECT singleton,trading_day,schema_version FROM dataset")] != [(1, day, schema_version)]):
                 raise DataUnavailableError("Unsupported schema or mismatched trading day")
             yield connection
         except sqlite3.Error:
