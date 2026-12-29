@@ -41,7 +41,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo 'Building production image; its build stage runs all seven CTests.'
+echo 'Building production image; its build stage runs CTest.'
 docker build --file "$repo_dir/collector/Dockerfile" --target runtime --tag "$runtime_image" "$repo_dir"
 docker build --file "$repo_dir/collector/Dockerfile" --target build --tag "$build_image" "$repo_dir"
 docker run --rm --network none --entrypoint /bin/sh "$runtime_image" -ec '
@@ -108,13 +108,15 @@ wait_for_rows() {
         if [[ "$count" =~ ^[0-9]+$ ]] && (( count >= $3 )); then return 0; fi
         sleep 1
     done
-    echo 'Timed out waiting for committed synthetic data.' >&2; return 1
+    printf 'Timed out waiting for TEST DOUBLE day %s, minimum %s.\n' "$1" "$3" >&2
+    return 1
 }
 
 compose config --quiet
 compose up --detach --no-build --pull never collector
 cid=$(compose ps --all --quiet collector)
-wait_for_rows "$day1" 'SELECT COUNT(*) FROM market_bars' 1
+# The Collector can close day1 before the reader sees it. Check it after
+# normal stop, when the shared directory lock permits a sidecar-free read.
 wait_for_rows "$day2" 'SELECT COUNT(*) FROM market_bars' 2
 before=$(query "$day2" 'SELECT COUNT(*) FROM market_bars')
 wait_for_rows "$day2" 'SELECT COUNT(*) FROM market_bars' "$((before + 1))"
@@ -146,6 +148,7 @@ sleep 2
 [[ $(docker inspect --format '{{.State.Status}}' "$cid") == exited ]]
 readonly_run /opt/collector/verify.sh "$day1"
 readonly_run /opt/collector/verify.sh "$day2"
+[[ $(query "$day1" 'SELECT COUNT(*) FROM market_bars') -ge 1 ]]
 [[ $(query "$day2" 'SELECT COUNT(*) FROM runs WHERE stopped_us IS NULL') == 0 ]]
 before=$(query "$day2" 'SELECT COUNT(*) FROM market_bars')
 
@@ -158,27 +161,24 @@ if readonly_run -ec "sqlite3 -readonly 'file:/app/data/$day2.sqlite?immutable=1'
     echo 'Readonly SQLite unexpectedly accepted a write' >&2; exit 1
 fi
 
-# Use the official SDK with no network to test pre-open login timeout/restart.
-# Separate data and flow prevent synthetic rows from being mistaken for live data.
+# Official SDK, no network. An unreachable front leaves the process alive
+# and publishing heartbeat; this is separate from the exit/restart check above.
 docker run --detach --name "$timeout_name" --network none --restart unless-stopped \
     --user "$COLLECTOR_UID:$COLLECTOR_GID" \
     --mount "type=bind,src=$COLLECTOR_DIR/config.ini,dst=/app/config.ini,readonly" \
     --mount "type=bind,src=$work/timeout-data,dst=/app/data" \
     --mount "type=bind,src=$work/timeout-flow,dst=/app/flow" "$runtime_image" >/dev/null
-restarted=false
-for ((attempt=0; attempt<75; attempt++)); do
-    if [[ $(docker inspect --format '{{.RestartCount}}' "$timeout_name") -gt 0 ]]; then restarted=true; break; fi
-    sleep 1
-done
-[[ "$restarted" == true ]]
+sleep 24
+[[ $(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$timeout_name") == 'true 0' ]]
+docker exec "$timeout_name" /bin/sh /opt/collector/healthcheck.sh
 docker logs "$timeout_name" > "$work/timeout.log" 2>&1
-grep -q 'startup connection/login timeout' "$work/timeout.log"
+grep -q 'event=runtime_status.*connected=0 logged_in=0.*bars_written=0' "$work/timeout.log"
 if grep -q 'TEST DOUBLE' "$work/timeout.log"; then echo 'Official SDK test loaded synthetic input' >&2; exit 1; fi
 docker stop --time 60 "$timeout_name" >/dev/null
 sleep 2
 [[ $(docker inspect --format '{{.State.Status}}' "$timeout_name") == exited ]]
-if compgen -G "$work/timeout-data/*.sqlite" >/dev/null; then
+if compgen -G "$work/timeout-data/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].sqlite" >/dev/null; then
     echo 'Offline official SDK unexpectedly produced a daily database' >&2; exit 1
 fi
-echo 'PASS: Docker build, synthetic ingestion, readonly verification, restart, stop and persistent datasets.'
+echo 'PASS: Docker build, synthetic ingestion, readonly verification, restart, stop, persistent datasets and offline SDK heartbeat.'
 echo 'Real CTP connectivity and market-data acceptance remain separate.'

@@ -6,7 +6,18 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly script_dir
 REPO_ROOT="$(cd -- "$script_dir/.." && pwd -P)"
-COLLECTOR_DIR="$REPO_ROOT/collector"
+readonly default_collector_dir="$REPO_ROOT/collector"
+COLLECTOR_DIR="${COLLECTOR_DIR:-$default_collector_dir}"
+[[ "$COLLECTOR_DIR" == /* && -d "$COLLECTOR_DIR" ]] || {
+    printf 'Error: COLLECTOR_DIR 必须是已存在的绝对目录。\n' >&2
+    exit 1
+}
+runtime_dir="$(cd -- "$COLLECTOR_DIR" && pwd -P)"
+[[ "$runtime_dir" != "$default_collector_dir" || "${COLLECTOR_DIR%/}" == "$default_collector_dir" ]] || {
+    printf 'Error: 独立运行目录不能指向原生 Collector 目录。\n' >&2
+    exit 1
+}
+COLLECTOR_DIR="$runtime_dir"
 COMPOSE_FILE="$REPO_ROOT/compose.yaml"
 COLLECTOR_UID="$(id -u)"
 COLLECTOR_GID="$(id -g)"
@@ -48,8 +59,8 @@ create_config() {
     [[ ! -e "$config_path" && ! -L "$config_path" ]] || return 0
     [[ -t 0 ]] || die '首次部署需要交互终端填写配置；也可预先创建 collector/config.ini。'
     local default_front default_broker front broker user password instruments
-    default_front=$(ini_value FrontMdAddr "$COLLECTOR_DIR/config.example.ini")
-    default_broker=$(ini_value BrokerID "$COLLECTOR_DIR/config.example.ini")
+    default_front=$(ini_value FrontMdAddr "$default_collector_dir/config.example.ini")
+    default_broker=$(ini_value BrokerID "$default_collector_dir/config.example.ini")
     printf '首次配置：请填写已确认的行情接入信息，账号可留空。\n' >&2
     read -r -p "FrontMdAddr [$default_front]: " front
     read -r -p "BrokerID [$default_broker]: " broker
@@ -73,7 +84,8 @@ create_config() {
 }
 
 check_config() {
-    [[ -f "$config_path" && -r "$config_path" ]] || die 'collector/config.ini 不存在或不可读。'
+    [[ -f "$config_path" && -r "$config_path" && ! -L "$config_path" ]] || die '运行目录的 config.ini 必须是可读的常规文件。'
+    [[ "$(stat -c '%a' -- "$config_path")" == 600 ]] || die 'config.ini 权限必须为 0600。'
     # Match the C++ parser's section/whitespace/last-value rules. Never print raw lines,
     # since a malformed line can contain credentials. Full field checks run in the image.
     awk '
@@ -103,7 +115,7 @@ check_config() {
 }
 
 check_existing_checkout() {
-    local cid mounted service project_files
+    local cid runtime_dir service project_files
     # Docker Desktop can represent WSL mounts with an internal path. Use the Compose
     # project config label to identify the checkout instead of comparing mount sources.
     for service in collector query dashboard; do
@@ -111,9 +123,23 @@ check_existing_checkout() {
         [[ -n "$cid" ]] || continue
         project_files=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid")
         [[ "$project_files" == "$COMPOSE_FILE" ]] || die '同名部署属于另一 checkout；请从原目录管理，未替换容器。'
-        if [[ "$service" == collector ]]; then
-            mounted=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/app/config.ini"}}{{.Source}}{{end}}{{end}}' "$cid")
-            [[ -n "$mounted" ]] || die '已有容器缺少预期配置挂载，未替换容器。'
+        runtime_dir=$(docker inspect --format '{{index .Config.Labels "org.derivatives-monitor.collector-dir"}}' "$cid")
+        [[ "${runtime_dir:-$default_collector_dir}" == "$COLLECTOR_DIR" ]] ||
+            die '同名部署已绑定其他运行目录；请从原运行目录管理。'
+    done
+}
+
+check_runtime_paths() {
+    local name path native_path
+    for name in data flow; do
+        path="$COLLECTOR_DIR/$name"
+        native_path="$default_collector_dir/$name"
+        if [[ "$COLLECTOR_DIR" != "$default_collector_dir" ]]; then
+            [[ ! -L "$path" ]] || die "独立运行目录的 $name 不能是符号链接。"
+            native_path=$(realpath -m -- "$native_path")
+            [[ "$path/" != "$native_path/"* && "$native_path/" != "$path/"* ]] ||
+                die "独立运行目录的 $name 与原生路径重叠。"
+            [[ ! "$path" -ef "$native_path" ]] || die "独立运行目录的 $name 与原生目录相同。"
         fi
     done
 }
@@ -152,7 +178,7 @@ status() {
         printf '%s: ' "$service"
         docker inspect --format 'status={{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}} restart_count={{.RestartCount}} last_exit_code={{.State.ExitCode}}' "$cid"
     done
-    compose logs --no-color --tail 100 collector | awk '/event=(health|persistence_failed|collector_failed|fatal)/ {print}'
+    compose logs --no-color --tail 100 collector | awk '/event=(runtime_status|persistence_failed|collector_failed|fatal)/ {print}'
 }
 
 [[ $# -ge 1 ]] || { usage >&2; exit 2; }
@@ -164,29 +190,36 @@ case "$command_name" in
     *) usage >&2; exit 2 ;;
 esac
 check_docker
+check_runtime_paths
+case "$command_name" in
+    up|stop)
+        command -v flock >/dev/null || die '需要 flock（util-linux）。'
+        exec 9<"$COMPOSE_FILE"
+        flock -n 9 || die '另一个部署操作正在运行。'
+        ;;
+esac
+check_existing_checkout
 case "$command_name" in
     up)
-        command -v flock >/dev/null || die '需要 flock（util-linux）。'
-        exec 9>"$COLLECTOR_DIR/.deploy.lock"
-        flock -n 9 || die '另一个部署操作正在运行。'
-        check_existing_checkout
         create_config
         check_config
         compose build collector query dashboard
         preflight
         compose up --detach --no-build --pull never collector query dashboard
-        printf '已部署 Collector、FastAPI 和 React 看板（不代表已收到真实行情）。\n看板：http://localhost:%s\nAPI：http://localhost:%s/docs\n日志：%s logs\n状态：%s status\n停止：%s stop\n' "${DASHBOARD_PORT:-8101}" "${QUERY_PORT:-8000}" "$0" "$0" "$0"
+        printf '已启动三服务，行情状态请单独核对。\n'
+        dashboard_address=$(compose port dashboard 8080)
+        query_address=$(compose port query 8000)
+        printf '看板：http://%s\nAPI：http://%s/docs\n' "$dashboard_address" "$query_address"
         status
         ;;
     logs) compose logs --follow --tail 100 collector query dashboard ;;
     status) status ;;
     stop)
-        check_existing_checkout
         compose stop --timeout 60 collector query dashboard
         printf '三个服务已停止；配置、数据和 flow 保留。\n'
         ;;
     verify)
-        [[ -f "$COLLECTOR_DIR/data/$1.sqlite" ]] || die "找不到日文件：collector/data/$1.sqlite（不会创建空库）。"
+        [[ -f "$COLLECTOR_DIR/data/$1.sqlite" ]] || die "运行目录中找不到日文件：data/$1.sqlite。"
         docker run --rm --network none --read-only --user "$COLLECTOR_UID:$COLLECTOR_GID" \
             --mount "type=bind,src=$COLLECTOR_DIR/data,dst=/app/data,readonly" \
             --entrypoint /bin/sh "$image_name" /opt/collector/verify.sh "$1"

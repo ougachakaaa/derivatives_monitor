@@ -4,7 +4,7 @@ COPY . /
 FROM python:3.12-slim-bookworm AS build
 ENV POETRY_VIRTUALENVS_IN_PROJECT=true PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
-RUN pip install --no-cache-dir poetry==2.2.1
+RUN pip install --no-cache-dir --timeout 60 poetry==2.2.1
 COPY query/pyproject.toml query/poetry.lock ./
 RUN poetry sync --no-interaction
 COPY query/__init__.py query/app.py query/errors.py ./query/

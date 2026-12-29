@@ -8,7 +8,7 @@
 
 ## 汇报首页与轮询
 
-- 首屏采用 MO Skew 汇报模式。页面从 coverage 中列出的 MO 月份显式选择 `month`，展示 latest 返回的对象、`skew_25d_vp`、`valuation_at`、`historical/current_usable`、`quality` 和 `reasons`；series 的 `baseline/change_vp/points` 用于当日变化和走势，minute 用于指定分钟回看。
+- 首屏采用 MO Skew 汇报模式。页面只把 coverage 中有效的 MO `YYMM` 月份作为显式选项；缺少可选月份时保留服务默认月。页面展示 latest 返回的对象、`skew_25d_vp`、`valuation_at`、`historical/current_usable`、`quality` 和 `reasons`；series 的 `baseline/change_vp/points` 用于当日变化和走势，minute 用于指定分钟回看。
 - 当前水平、当日变化、数据时间和可信程度位于主要汇报区域；Collector / CTP / coverage / database / session 诊断保留在默认折叠的独立区域，不与 Skew 业务可用性合并为一个状态。
 - 页面每 5 秒请求 Skew latest/series 与诊断资源，单次请求 4 秒超时；最后接收时间统一显示为北京时间。轮询和超时只影响展示状态，不改变 API 的评估时刻、分钟封口、quote age 或 current usability。
 - Skew 与页面展示的翼 IV 保留两位小数。显示舍入不得反向参与插值、当日变化或其他计算；图表只对 API 数值做显示缩放，不在浏览器计算 IV、delta、forward 或 Skew。

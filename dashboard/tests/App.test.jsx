@@ -39,6 +39,17 @@ test('first screen reports selected MO current value, daily change, time, qualit
   expect(screen.getByText('运行与数据诊断').closest('details').open).toBe(false);
 });
 
+test('TEST DOUBLE coverage without an MO month keeps the service default', async () => {
+  const fetch = mount(path => path === '/api/coverage' ? response({
+    ...fixture(path), groups: [{ exchange: 'CFFEX', product: 'MO', month: '—' }],
+  }) : undefined);
+  await waitFor(() => expect(screen.getByTestId('skew-value').textContent).toBe('1.23 vp'));
+  expect(screen.getByLabelText('MO 到期月').value).toBe('');
+  expect(screen.getByRole('option', { name: '服务默认月' })).toBeTruthy();
+  expect(screen.queryByRole('option', { name: 'MO—' })).toBeNull();
+  expect(fetch.mock.calls.some(([url]) => url.includes('month=%E2%80%94'))).toBe(false);
+});
+
 test('PARTIAL is visible without suppressing a usable API value', async () => {
   mount(path => path.startsWith('/api/skew/latest') ? response({ ...current, reasons: ['PARTIAL_INPUT'], quality: { ...quality, completeness: 'PARTIAL', observed_count: 9, usable_count: 8, missing_count: 1 } }) : undefined);
   await screen.findByText('当前可用 · 部分输入');

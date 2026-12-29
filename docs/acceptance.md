@@ -1,6 +1,17 @@
-# 当前 MVP 状态
+# 当前产品验收状态
 
-**MVP 未完成。** 完成标准见 [MVP](mvp.md)；工程 TEST DOUBLE 回归不替代真实行情、人工使用或性能证据。
+**当前产品尚未完成。** 目标和证据要求见 [MVP](mvp.md)。
+
+| 当前交付范围 | 工程与运行事实 | 待验或待实现 |
+|---|---|---|
+| WSL 三服务部署 | Compose 提供 Collector、Query、Dashboard；运行目录与端口可独立于原生服务。Windows 浏览器、真 Docker Engine、空闲及 TEST DOUBLE 证据按部署版本留在 [WP1](https://github.com/ougachakaaa/derivatives_monitor/issues/2) | 真实 CTP 行情和目标低配环境的容量 |
+| 股指全量采集 | Collector 已实现 CTP MdApi 与 15 秒 Market Bar，原生工具可发布清单 | 七个股指品种全挂牌清单、自动刷新、实际订阅和进数验证 |
+| 股票、监控和导出 | 现有页面提供单月 Skew 汇报与诊断，Query 可读取 Runtime 现态 | TickFlow 样本、双行情源监控工作台、归档下载及回读 |
+| Raw v2 下游读取 | Collector 提交 v2 `market_bars`；Query 可发现日库，现行 `/api/summary` 和 `/api/snapshots` 仍通过 Data Provider 的 v1 schema 校验 | [WP5](https://github.com/ougachakaaa/derivatives_monitor/issues/6) 对齐 [HTTP 契约](contracts/read-path.md) 的 `/api/market-bars`，迁移汇总、Market Frame 和 Skew provenance，并验证 Dashboard 诊断读取 |
+
+## 既有单月 Skew 验收
+
+下表保留原有业务及性能门槛。TEST DOUBLE 用于工程验证，实盘、人工使用和性能各需独立证据。
 
 | 门槛 | 当前状态 | 剩余缺口 |
 |---|---|---|
@@ -26,7 +37,7 @@
 | 部署环境 | 已有 data/flow 持久目录约束与 Docker 日志轮转配置 | 固定环境的时钟同步、运行身份可写、剩余空间、Market/Runtime DB 增长观察及原生日志容量/保留限制仍需证据 |
 | 真实连续运行 | 尚缺该阶段完整现场证据 | 按 [现场模板](live-acceptance-template.md#collector-第一阶段可靠性验收)完成连续运行、断网、强杀、heartbeat stall 和持久性安全验收，关联故障前后 Runtime/Market 事实，证明实际恢复采集 |
 
-历史观察的业务语义与物理协议已冻结，存储实现、消费者适配及相应失败场景验证尚未完成；窗口内短暂 session 变化及缺失观察的解释能力受 [History 证据边界](contracts/collector-health.md#历史解释边界)约束。不得由文档检查、已有 TEST DOUBLE 或仅 unhealthy 的结果关闭上述门槛。
+历史观察的协议与 Collector 存储实现已具备，Runtime History 的 HTTP/UI 消费与真实长期验证待完成。窗口内短暂 session 变化及缺失观察的解释能力受 [History 证据边界](contracts/collector-health.md#历史解释边界)约束。不得由文档检查、已有 TEST DOUBLE 或仅 unhealthy 的结果关闭上述门槛。
 
 ## Collector Health 缺口
 

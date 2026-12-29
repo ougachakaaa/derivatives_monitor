@@ -29,10 +29,11 @@ elif a[0]=='compose':
  elif op=='build' and os.environ.get('MOCK_BUILD_FAIL'): sys.exit(1)
  elif op=='up': state.write_text('running')
  elif op=='stop': state.write_text('exited')
- elif op=='logs': print('event=health accepted=10 written=5')
+ elif op=='logs': print('event=runtime_status ticks_received=10 bars_written=5')
+ elif op=='port': print('127.0.0.1:8102')
 elif a[0]=='inspect':
  if 'project.config_files' in a[2]: print(os.environ.get('MOCK_CONFIG_FILES',os.environ['COMPOSE_FILE']))
- elif '.Mounts' in a[2]: print(os.environ['COLLECTOR_DIR']+'/config.ini')
+ elif 'org.derivatives-monitor.collector-dir' in a[2]: print(os.environ.get('MOCK_RUNTIME_DIR',''))
  else: print('status=running restart_count=0 last_exit_code=0')
 elif a[0]=='run':
  if os.environ.get('MOCK_PREFLIGHT_FAIL'): sys.exit(1)
@@ -58,6 +59,7 @@ class DeployTest(unittest.TestCase):
         docker.write_text('#!' + sys.executable + '\n' + MOCK); docker.chmod(0o755)
         self.log = self.root / 'docker.jsonl'
         self.env = dict(os.environ, PATH=str(bindir) + ':' + os.environ['PATH'], MOCK_LOG=str(self.log))
+        self.env.pop('COLLECTOR_DIR', None)
         self.script = self.root / 'scripts/deploy.sh'
 
     def tearDown(self):
@@ -71,6 +73,7 @@ class DeployTest(unittest.TestCase):
         path = self.collector / 'config.ini'
         path.write_text('[config]\nFrontMdAddr=tcp://127.0.0.1:1\nInstruments=IF2609\n'
                         'DataDirectory=data\nFlowPath=flow\nRunSeconds=0\n' + extra)
+        path.chmod(0o600)
         return path
 
     def calls(self):
@@ -183,6 +186,35 @@ class DeployTest(unittest.TestCase):
         self.config(); self.log.with_suffix('.state').write_text('running')
         result = self.run_script('up', MOCK_CONFIG_FILES='/different/compose.yaml')
         self.assertNotEqual(result.returncode, 0); self.assert_no_up()
+
+    def test_isolated_directory_and_existing_project_ownership(self):
+        isolated = self.root / 'isolated collector'
+        isolated.mkdir()
+        config = isolated / 'config.ini'
+        shutil.copy2(self.config(), config)
+        result = self.run_script('up', COLLECTOR_DIR=str(isolated))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((isolated / 'data').is_dir())
+        self.assertIn('127.0.0.1:8102', result.stdout)
+        for command in ('status', 'logs', 'stop'):
+            result = self.run_script(command, MOCK_RUNTIME_DIR=str(isolated))
+            self.assertIn('其他运行目录', result.stderr)
+        result = self.run_script('stop', COLLECTOR_DIR=str(isolated), MOCK_RUNTIME_DIR=str(isolated))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_isolated_directory_rejects_native_data_alias_and_insecure_config(self):
+        alias = self.root / 'collector-alias'
+        alias.symlink_to(self.collector, target_is_directory=True)
+        self.assertIn('指向原生', self.run_script('up', COLLECTOR_DIR=str(alias)).stderr)
+        isolated = self.root / 'isolated'
+        isolated.mkdir()
+        (isolated / 'data').symlink_to(self.collector / 'data')
+        result = self.run_script('up', COLLECTOR_DIR=str(isolated))
+        self.assertIn('符号链接', result.stderr)
+        config = self.config()
+        config.chmod(0o644)
+        self.assertIn('0600', self.run_script('up').stderr)
+        self.assert_no_up()
 
     def test_verify_missing_and_readonly_mount(self):
         result = self.run_script('verify', '20260907')

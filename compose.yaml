@@ -1,5 +1,9 @@
+x-runtime-labels: &runtime-labels
+  org.derivatives-monitor.collector-dir: "${COLLECTOR_DIR:?Run scripts/deploy.sh}"
+
 services:
   collector:
+    labels: *runtime-labels
     image: derivatives-monitor-collector:local
     platform: linux/amd64
     build:
@@ -40,6 +44,7 @@ services:
         max-size: "10m"
         max-file: "3"
   query:
+    labels: *runtime-labels
     image: derivatives-monitor-query:local
     platform: linux/amd64
     build:
@@ -72,6 +77,7 @@ services:
         max-size: "10m"
         max-file: "3"
   dashboard:
+    labels: *runtime-labels
     image: derivatives-monitor-dashboard:local
     platform: linux/amd64
     build:

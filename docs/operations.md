@@ -4,7 +4,7 @@
 
 本文件只提供运行、维护、故障处理与恢复规程，不定义系统结构或业务行为。当前结构见 [Architecture](../ARCHITECTURE.md)，精确部署和读写边界见 [Contracts](README.md)。
 
-实际命令以 [Collector 手册](../collector/README.md)、[Query 手册](../query/README.md)和[Dashboard 手册](../dashboard/README.md)为准。默认看板 `http://localhost:8101`，API `http://localhost:8000/docs`。示例日期必须换成已有源 TradingDay；启动成功不代表收到行情。
+实际命令以 [Collector 手册](../collector/README.md)、[Query 手册](../query/README.md)和[Dashboard 手册](../dashboard/README.md)为准。默认看板 `http://127.0.0.1:8101`，API `http://127.0.0.1:8000/docs`。示例日期必须换成已有源 TradingDay；启动成功不代表收到行情。
 
 ## 选择运行方式与日常检查
 
@@ -39,6 +39,22 @@ native `up` 还会预检 sqlite3 CLI 和 healthcheck 使用的 shell/coreutils�
 ## Docker Compose 部署
 
 要求 Linux x86-64 Docker Engine、Compose v2、Git 和 Bash。执行 `./scripts/deploy.sh up` 完成首次配置、构建、预检和后台启动；更新代码后仍使用该命令。首次运行创建权限受限的 `collector/config.ini`，已有配置原样复用。默认页面端口为 8101、API 端口为 8000，可用 `DASHBOARD_PORT` 与 `QUERY_PORT` 调整。
+
+原生服务仍在运行或默认端口被占用时，在 WSL 与 Windows 分别确认备用端口后使用独立目录。例如：
+
+```bash
+export COLLECTOR_DIR="$HOME/.local/state/derivatives-monitor/runtime"
+export DASHBOARD_PORT=8102 QUERY_PORT=8001
+install -d -m 700 -- "$COLLECTOR_DIR"
+./scripts/deploy.sh up
+./scripts/deploy.sh status
+./scripts/deploy.sh logs
+./scripts/deploy.sh stop
+```
+
+首次可交互建配置，或在运行目录准备权限为 `0600` 的 `config.ini`。复用原生配置时，先将需要的已发布合约清单复制到独立目录，确认 `InstrumentsFile` 以容器内配置所在位置解析，且位于已挂载的数据目录。保留原生 Market DB、Runtime DB 和 flow。部署脚本会报告实际宿主地址。Windows 浏览器用该地址打开页面，并核对 Dashboard 的 `/healthz`、同源 `/api/health`、Query 的 `/healthz` 与 `/docs`。管理同一 Docker 部署时保持相同目录和端口设置。
+
+更新前可将三服务当前镜像 ID 分别打上本地回滚标签，并留存当前 Compose 版本和配置。若更新后的服务有故障，先用部署入口停止本项目，再把保留的镜像标回 Compose 对应的三个 `derivatives-monitor-*:local` 标签。在配置与镜像兼容的前提下，使用当前 checkout 的 Compose 文件和相同目录、端口与 UID/GID 执行 `docker compose -p derivatives-monitor -f compose.yaml up -d --no-build --pull never`，然后复核健康、数据完整性与浏览器访问。运行前须导出 `COLLECTOR_DIR`、`COLLECTOR_UID=$(id -u)` 和 `COLLECTOR_GID=$(id -g)`，并先通过部署入口的 `status` 核对归属。遇到不兼容的持久库，停在故障排查并保留库、WAL 和 SHM。
 
 `logs` 跟随三服务日志，`status` 查看三服务状态、重启次数和采集摘要，`stop` 正常停止并保留数据，`verify YYYYMMDD` 在隔离容器中只读检查指定交易日。不要同时运行 native Collector 和 Docker Collector 写同一数据目录。若需保留 Query/Dashboard 而只停止容器 Collector：
 
@@ -97,6 +113,13 @@ QUERY_URL=http://127.0.0.1:8000 ./dev up dashboard --dashboard-port 8101
 - 不删除运行依赖的 `collector/build/` 工具、不清理配置/data/flow；Raw、universe 原响应与 generations 暂不自动轮转，观察剩余磁盘并制定保留策略。磁盘故障时优先保留证据，不能删库换取“健康”。
 
 ## 故障处理
+
+Query 冷构建若因 PyPI 下载超时或连接重置失败，先检查 Docker 构建网络。WSL 已配置可从 Docker 构建环境访问的代理时，可以先单独构建 Query，再从正式入口重试。设置同一运行目录及端口，导出 `COLLECTOR_UID=$(id -u)` 和 `COLLECTOR_GID=$(id -g)`，并用 `./scripts/deploy.sh status` 核对项目归属：
+
+```bash
+docker compose -p derivatives-monitor -f compose.yaml build --build-arg HTTPS_PROXY --build-arg HTTP_PROXY query
+./scripts/deploy.sh up
+```
 
 API 失败先检查 `/healthz` 与数据读取错误；Collector 可能仍正常采集。心跳缺失/过期不能用旧 JSON 判定健康；Collector Health 的目标语义见 [Contract](contracts/collector-health.md)，当前 unknown/stale 诊断输出与接入缺口见 [Acceptance](acceptance.md#collector-health-缺口)。CTP 断线后的重连由 SDK 处理，应用重新登录订阅；不可声称补回断线期间行情。
 

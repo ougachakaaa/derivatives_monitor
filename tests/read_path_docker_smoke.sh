@@ -53,6 +53,8 @@ services:
   collector:
     image: $project:collector
     environment:
+      DM_TEST_DAY1: "20260904"
+      DM_TEST_DAY2: "20260907"
       LD_PRELOAD: /opt/test/libfake_md.so
     volumes:
       - type: bind
@@ -75,27 +77,50 @@ compose up -d --no-build --pull never collector query dashboard
 # Query through Nginx using a disposable HTTP client from the backend image.
 http() {
     docker run --rm --network "${project}_default" --entrypoint python "$project:query" -c '
-import json, sys, urllib.request
-with urllib.request.urlopen("http://dashboard:8080" + sys.argv[1], timeout=6) as response:
+import json, sys, urllib.error, urllib.request
+try:
+    response = urllib.request.urlopen("http://dashboard:8080" + sys.argv[1], timeout=6)
+except urllib.error.HTTPError as error:
+    response = error
+with response:
+    assert response.status == int(sys.argv[2]), (response.status, response.read())
     value = json.load(response)
-for key in sys.argv[2:]: value = value[key]
+for key in sys.argv[3:]:
+    value = value[key]
 print(value if isinstance(value, (str, int)) else json.dumps(value))
 ' "$@"
 }
+rows() {
+    # Query's active read-only mount must see committed v2 rows independently
+    # of the current v1 HTTP reader. SQLite uses the writer's WAL and SHM.
+    compose exec -T query python -c '
+import sqlite3
+with sqlite3.connect("file:/data/20260907.sqlite?mode=ro", uri=True, timeout=1) as db:
+    print(db.execute("SELECT COUNT(*) FROM market_bars").fetchone()[0])
+'
+}
 wait_rows() {
     local attempt value
-    for ((attempt=0; attempt<45; attempt++)); do
-        value=$(http '/api/summary?day=20260907' rows 2>/dev/null) || value=0
+    for ((attempt=0; attempt<75; attempt++)); do
+        value=$(rows 2>/dev/null) || value=0
         if [[ "$value" =~ ^[0-9]+$ ]] && ((value >= $1)); then return 0; fi
         sleep 1
     done
-    echo 'No increasing HTTP snapshot count' >&2; return 1
+    echo 'No increasing v2 SQLite Market Bar count' >&2; return 1
 }
-wait_rows 3
-http /api/health | tee "$work/health.json"
-http '/api/summary?day=20260907' | tee "$work/summary.json"
-grep -q 'TEST DOUBLE' "$work/summary.json"
-before=$(http '/api/summary?day=20260907' rows)
+wait_rows 2
+http /api/health 200 | tee "$work/health.json"
+[[ $(http /api/health 200 collector status) == running ]]
+[[ $(http /api/days 200 days | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["day"])') == 20260907 ]]
+http /api/coverage 200 > "$work/coverage.json"
+http /api/sessions 200 > "$work/sessions.json"
+# The current reader still serves the v1 snapshots API. Verify the actual
+# incompatibility against a v2 file with already observed WAL/SHM and rows.
+for endpoint in summary snapshots; do
+    [[ $(http "/api/$endpoint?day=20260907" 503 error) == 'Unsupported schema or mismatched trading day' ]]
+done
+http '/api/market-bars?day=20260907' 404
+before=$(rows)
 wait_rows "$((before + 2))"
 for service in collector query dashboard; do
     cid=$(compose ps -q "$service")
@@ -110,34 +135,43 @@ compose exec -T dashboard wget -q -O - http://127.0.0.1:8080/ | tee "$work/index
 grep -q '/assets/' "$work/index.html"
 compose exec -T query python -c '
 from pathlib import Path
-from data_provider.storage import Store
 assert not Path("/app/config.ini").exists()
 try: Path("/data/SHOULD_NOT_EXIST").write_text("bad")
 except OSError: pass
 else: raise AssertionError("data mount accepted a write")
-with Store("/data").connect("20260907") as db:
-    import sqlite3
-    try: db.execute("DELETE FROM snapshots")
-    except sqlite3.OperationalError: pass
+import sqlite3
+with sqlite3.connect("file:/data/20260907.sqlite?mode=ro", uri=True, timeout=1) as db:
+    assert db.execute("PRAGMA user_version").fetchone() == (2,)
+    assert db.execute("SELECT COUNT(*) FROM runs WHERE source LIKE ?", ("%TEST DOUBLE%",)).fetchone()[0] > 0
+    try: db.execute("DELETE FROM market_bars")
+    except sqlite3.OperationalError as error:
+        assert error.sqlite_errorcode == sqlite3.SQLITE_READONLY
     else: raise AssertionError("SQLite accepted a write")
 '
 collector_id=$(compose ps -q collector)
 query_id=$(compose ps -q query)
 compose up -d --no-build --pull never collector query dashboard
 [[ $(compose ps -q collector) == "$collector_id" && $(compose ps -q query) == "$query_id" ]]
-before=$(http '/api/summary?day=20260907' rows)
+before=$(rows)
 compose stop query dashboard
 sleep 3
 [[ $(docker inspect -f '{{.State.Running}}' "$collector_id") == true ]]
 compose up -d --no-build --pull never query dashboard
 wait_rows "$((before + 2))"
+before=$(rows)
 compose stop --timeout 60 collector
 [[ $(docker inspect -f '{{.State.ExitCode}}' "$collector_id") == 0 ]]
-[[ $(http /api/health collector status) == stopped ]]
-[[ $(http '/api/summary?day=20260904' rows) -gt 0 ]]
-before=$(http '/api/summary?day=20260907' rows)
+[[ $(http /api/health 200 collector status) == stopped ]]
+for day in 20260904 20260907; do
+    docker run --rm --network none --read-only --user "$COLLECTOR_UID:$COLLECTOR_GID" \
+        --mount "type=bind,src=$COLLECTOR_DIR/data,dst=/app/data,readonly" \
+        --entrypoint /bin/sh "$project:collector" /opt/collector/verify.sh "$day"
+done
+http '/api/summary?day=20260904' 503
 [[ $(stat -c '%u:%g' "$COLLECTOR_DIR/data/20260907.sqlite") == "$COLLECTOR_UID:$COLLECTOR_GID" ]]
 compose up -d --no-build --pull never --force-recreate collector query
 wait_rows "$((before + 2))"
-echo 'PASS: three images, app healthchecks, Nginx API proxy, shared readonly WAL, independent stops, persistence and recreation.'
+[[ $(compose ps -q collector) != "$collector_id" && $(compose ps -q query) != "$query_id" ]]
+[[ $(http /api/health 200 collector status) == running ]]
+echo 'PASS: three images, app healthchecks, Nginx API proxy, shared readonly WAL, explicit v2 HTTP rejection, independent stops, persistence and recreation.'
 echo 'Synthetic TEST DOUBLE input only; real CTP acceptance remains separate.'

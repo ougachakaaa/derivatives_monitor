@@ -6,7 +6,7 @@
 
 ## 数据与隔离
 
-- 宿主 `collector/data/`、`collector/flow/` 的生命周期独立于服务/镜像/构建。没有数据迁移，也不是容器临时层；不得用清理镜像或项目目录的动作删除历史数据。
+- Docker 默认在仓库的 `collector/` 下使用 `config.ini`、`data/` 和 `flow/`。所有部署子命令接受同一个 `COLLECTOR_DIR`，它必须指向宿主已存在的绝对目录。独立运行目录的 data/flow 必须与原生目录隔离。配置和运行目录的生命周期独立于服务、镜像和构建，切换路径需显式准备配置和持久文件。
 - 开发期旧 Runtime DB 的显式重建是上述保留规则的有限例外：仅为采用 [当前 Runtime schema](raw-boundary.md#运行库与发布)，可在停止 Collector、关闭读连接后，由部署/开发动作删除不符合该 schema 的 `collector-runtime.sqlite`，再启动已实现当前协议的 Collector 创建新库；不要求保留该旧格式运行历史。此例外不适用于 Market 日库、配置、flow 或符合当前 schema 的历史库，不授权服务更新自动清理数据。Collector 本身不得迁移、自动修复或删除不兼容库。
 - Docker Collector 可写 `/app/data`；Query 同 UID/GID 只读挂载该目录到 `/data` 并设置只读 rootfs，不挂载 Docker socket、Collector flow 或 CTP 凭据；Dashboard 无数据/flow/配置/Docker socket 挂载，也无 CTP 凭据。
 - Docker 配置只读挂载，以 0600 保存本地 INI；Docker 部署入口不覆盖已有配置。三个正式镜像保持 repository root build context，各自通过同目录 `Dockerfile.dockerignore` 采用 deny-by-default 白名单。Query 镜像的 build 输入明确包含同一环境中的 `data_provider/`、`analytics/`、`query/` 三个源码包及 owner tests，runtime stage 只携带生产源码与 Calendar；配置、凭据、Raw、日志、flow、参考咨询原件和本机工具不进入上下文。新增仓库文件默认不进入既有镜像，成为构建依赖时须显式更新所属镜像的白名单。
@@ -18,7 +18,7 @@ Skew 审核参考包可保存在数据目录的 `references/analytics/`，由独
 ## 生命周期
 
 - Collector 无 Query/Dashboard 启动依赖。API 不调用管理器；日历不触发开收盘启停。
-- 仓库级 `scripts/deploy.sh up` 是唯一正式 Docker system deployment 入口，首次交互配置、后续复用。它协调三服务构建、预检、启动、状态、日志和停止，但 Collector 的配置与 runtime state 仍归 `collector/`。固定 `DataDirectory=data`、`FlowPath=flow`、`RunSeconds=0`；默认单次登录请求超时 120 秒（首次连接失败保持常驻）、状态日志 10 秒，Market Bar 固定为 15 秒且封口 grace 固定为 1 秒，不是部署配置。构建、测试和权限/配置预检在更新现有容器前完成；固定 Compose 项目禁止另一 checkout 接管原实例。
+- 仓库级 `scripts/deploy.sh up` 是唯一正式 Docker system deployment 入口，首次交互配置、后续复用。它协调三服务构建、预检、启动、状态、日志和停止，但 Collector 的配置与 runtime state 仍归 `collector/`。固定 `DataDirectory=data`、`FlowPath=flow`、`RunSeconds=0`；默认单次登录请求超时 120 秒（首次连接失败保持常驻）、状态日志 10 秒，Market Bar 固定为 15 秒且封口 grace 固定为 1 秒，不是部署配置。构建、测试和权限/配置预检在更新现有容器前完成；固定 Compose 项目按 checkout 与运行目录核对归属。旧容器无运行目录标签时，视为其原 checkout 的默认目录。
 - Docker 使用 `unless-stopped`，Collector 直接接收 SIGTERM，停止宽限 60 秒。`stop` 保留数据；故障可能反复重启，必须通过日志/退出码/重启计数判断，不把 running 当成功行情。
 - Docker 日志每份 10MB、保留三份。`logs` 的退出不停止采集；更新前按需要导出旧容器日志。
 - 原生管理器使用三个用户 systemd 服务及 universe 定时器，并按 [Universe Tool Contract](../../collector/scripts/CONTRACT.md#保留发布与失败)的发布结果决定是否正常重启活跃 Collector；手工 `up` 则启用并重启三个服务。08:45/09:00/09:15 与 20:40/21:00/21:15 为更新/重试点。此 Python 管理工具不进入 C++ 采集运行时。
