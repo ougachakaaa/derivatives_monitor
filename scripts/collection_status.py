@@ -8,12 +8,12 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
-from data_provider.contract_coverage import coverage, match_id, read_json
+from data_provider.contract_coverage import coverage, match_id
 from data_provider.errors import DataProviderError, DataNotFoundError
 from data_provider.market_calendar import INDEX_PRODUCTS, parse_day
 from data_provider.runtime_status import read_runtime_status, diagnostic
 from data_provider.storage import Store
-from stock_collector.store import read_only
+from stock_collector.store import read_only, usable_quote
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 CTP_FIELDS = ("run_id", "process_state", "connected", "logged_in", "target_count", "subscribed_count",
@@ -77,15 +77,24 @@ def ctp_status(store, day, runtime, listing):
 
 def stock_status(directory):
     try:
-        state = read_json(directory / "status.json")
+        with (directory / "status.json").open("rb") as stream:
+            content = stream.read(65_537)
+        if len(content) > 65_536:
+            raise ValueError("stock diagnostic exceeds size limit")
+        state = json.loads(content)
+        if not isinstance(state, dict) or state.get("schema_version", 1) not in (1, 2):
+            raise ValueError("unsupported stock diagnostic schema")
         age = time.time_ns() // 1_000_000 - state["heartbeat_ms"]
         state["heartbeat_current"] = 0 <= age <= 30_000
         if not state["heartbeat_current"]:
-            state.update(source_available=None, source_fresh=None, status="stale")
+            state.update(status="stale")
+        if not state["heartbeat_current"] or state.get("schema_version") != 2:
+            state.update(source_available=None, source_fresh=None, quote_state="unknown",
+                         run=None, latest_batch=None)
         return state
     except (OSError, ValueError, KeyError, TypeError):
         return {"status": "unknown", "heartbeat_current": False, "source_available": None,
-                "source_fresh": None}
+                "source_fresh": None, "quote_state": "unknown", "run": None, "latest_batch": None}
 
 
 def size(path):
@@ -182,33 +191,58 @@ def stock_evidence(directory, day, since):
     result = {"db_bytes": size(path), "wal_bytes": size(path.with_name(path.name + "-wal")), "symbols": {}}
     if not path.is_file():
         return dict(result, status="no_stock_day")
+    delays = {}
     try:
         with read_only(path) as db:
             db.execute("BEGIN")
-            for batch in db.execute("SELECT * FROM batches WHERE requested_ms>=? ORDER BY id", (since // 1000,)):
+            rows = db.execute("SELECT * FROM batches WHERE requested_ms>=? ORDER BY id", ((since + 999) // 1000,))
+            for batch in rows:
                 by_symbol = {row["symbol"]: row for row in db.execute(
-                    """SELECT o.symbol,o.disposition,o.quality,q.source_ms,q.price_unit,q.volume_unit,q.amount_unit
+                    """SELECT o.symbol,o.disposition,o.quality,q.source_ms,q.last_price,q.volume,q.amount,
+                              q.price_unit,q.volume_unit,q.amount_unit
                        FROM observations o LEFT JOIN quotes q ON o.quote_id=q.id WHERE o.batch_id=?""", (batch["id"],)
                 )}
                 for symbol in json.loads(batch["symbols"]):
                     report = result["symbols"].setdefault(symbol, {"reserved": 0, "responses_ok": 0,
-                        "known_attempts": 0, "last_source_ms": None, "last_receive_ms": None, "observations": {},
-                        "latest_quality": None, "units": None})
+                        "http_succeeded": 0, "known_attempts": 0, "valid_observations": 0,
+                        "first_source_ms": None, "last_source_ms": None, "last_receive_ms": None,
+                        "last_commit_ms": None, "latest_quote": None, "latest_quality": None,
+                        "units": None, "observations": Counter(), "quality_counts": Counter(),
+                        "new_rows": 0, "invalid_observations": 0})
                     report["reserved"] += 1
                     report["responses_ok"] += batch["outcome"] == "ok"
+                    code = batch["http_status"]
+                    report["http_succeeded"] += code is not None and 200 <= code < 300
                     report["known_attempts"] += batch["outcome"] not in ("reserved", "interrupted")
                     if batch["received_ms"] is not None:
                         report["last_receive_ms"] = batch["received_ms"]
                     row = by_symbol.get(symbol)
                     if row is not None:
-                        kinds = report["observations"]
-                        kinds[row["disposition"]] = kinds.get(row["disposition"], 0) + 1
-                        report["latest_quality"] = json.loads(row["quality"])
-                        if row["source_ms"] is not None:
-                            report["last_source_ms"] = max(report["last_source_ms"] or 0, row["source_ms"])
-                            report["units"] = [row[key] for key in ("price_unit", "volume_unit", "amount_unit")]
+                        quality = json.loads(row["quality"])
+                        valid = usable_quote(row["last_price"], quality)
+                        report["observations"][row["disposition"]] += 1
+                        report["quality_counts"].update(quality)
+                        report["latest_quality"] = quality
+                        report["last_commit_ms"] = batch["committed_ms"]
+                        report["new_rows"] += row["disposition"] in ("new", "revision")
+                        report["valid_observations"] += valid
+                        report["invalid_observations"] += not valid and row["disposition"] != "missing_symbol"
+                        source_ms = row["source_ms"]
+                        if source_ms is not None:
+                            delays.setdefault(symbol, []).append(batch["received_ms"] - source_ms)
+                            report["first_source_ms"] = min(report["first_source_ms"] or source_ms, source_ms)
+                            if source_ms >= (report["last_source_ms"] or 0):
+                                report["last_source_ms"] = source_ms
+                                report["units"] = [row[key] for key in ("price_unit", "volume_unit", "amount_unit")]
+                                report["latest_quote"] = {key: row[key] for key in ("last_price", "volume", "amount")}
+                                report["latest_quote"].update(received_ms=batch["received_ms"],
+                                                              committed_ms=batch["committed_ms"], quality=quality)
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return dict(result, symbols={}, status="unavailable")
+    for symbol, report in result["symbols"].items():
+        values = sorted(delays.get(symbol, []))
+        report["receive_delay_ms"] = {f"p{p}": percentile(values, p) for p in (0, 50, 95, 99, 100)}
+        report["receive_delay_samples"] = len(values)
     return dict(result, status="read")
 
 

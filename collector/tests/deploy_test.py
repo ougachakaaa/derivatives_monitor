@@ -239,6 +239,22 @@ class DeployTest(unittest.TestCase):
         self.assertFalse(any('build' in a for a in self.calls()))
         self.assertEqual(self.log.with_suffix('.state').read_text(), 'exited')
 
+    def test_stock_update_and_restart_only_target_stock(self):
+        release = 'a' * 40
+        self.config()
+        self.log.with_suffix('.state').write_text('running')
+        self.assertEqual(self.run_script('stock-up', release).returncode, 0)
+        self.assertEqual(self.run_script('stock-restart').returncode, 0)
+        calls = self.calls()
+        self.assertEqual([a for a in calls if a[:2] == ['image', 'inspect']],
+                         [['image', 'inspect', f'derivatives-monitor-stock-collector:{release}']])
+        compose_actions = [a[5:] for a in calls if a[0] == 'compose' and len(a) > 5 and a[5] != 'ps']
+        self.assertEqual(compose_actions, [
+            ['up', '--detach', '--no-deps', '--no-build', '--pull', 'never', 'stock-collector'],
+            ['restart', 'stock-collector'],
+        ])
+        self.assertFalse(any(a[0] == 'run' for a in calls))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -33,6 +33,7 @@ class TickFlow:
         )
         try:
             with self.opener.open(request, timeout=8) as response:
+                status = response.status
                 body = response.read(RESPONSE_LIMIT + 1)
         except urllib.error.HTTPError as error:
             try:
@@ -56,6 +57,6 @@ class TickFlow:
             rows = json.loads(body)["data"]
             if not isinstance(rows, list):
                 raise ValueError
-            return rows
+            return status, rows
         except (ValueError, TypeError, KeyError):
-            raise QuotesError("invalid_response", 200) from None
+            raise QuotesError("invalid_response", status) from None

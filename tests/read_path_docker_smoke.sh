@@ -13,7 +13,6 @@ COLLECTOR_UID=$(id -u); COLLECTOR_GID=$(id -g)
 export COLLECTOR_UID COLLECTOR_GID
 mkdir -p "$COLLECTOR_DIR/data" "$COLLECTOR_DIR/flow" "$COLLECTOR_DIR/stock-config" "$COLLECTOR_DIR/stock-data"
 printf '%s\n' '{"enabled":true,"symbols":["600000.SH"],"interval_seconds":7}' > "$COLLECTOR_DIR/stock-config/config.json"
-python3 -c 'import time; print(int(time.monotonic()*1000))' > "$COLLECTOR_DIR/stock-config/clock-anchor"
 compose() { docker compose -p "$project" -f "$repo_dir/compose.yaml" -f "$work/override.yaml" "$@"; }
 cleanup() {
     local result=$?
@@ -83,6 +82,7 @@ docker create --name "$project-extract" "$project:build" /bin/true >/dev/null
 docker cp "$project-extract:/build/libfake_md.so" "$work/libfake_md.so"
 docker rm "$project-extract" >/dev/null
 chmod 644 "$work/libfake_md.so"
+python3 -c 'import time; print(int(time.monotonic()*1000))' > "$COLLECTOR_DIR/stock-config/clock-anchor"
 compose up -d --no-build --pull never collector query dashboard stock-collector
 
 # Query through Nginx using a disposable HTTP client from the backend image.
@@ -189,17 +189,22 @@ PY2
     return 1
 }
 wait_stock status unconfigured
+wait_stock source_available False
+wait_stock source_fresh False
 [[ ! -e "$COLLECTOR_DIR/stock-data/20261230.sqlite" ]]
 (umask 077; printf '%s\n' 'TEST-DOUBLE-WRONG' > "$COLLECTOR_DIR/stock-config/tickflow.key")
 before=$(rows)
 compose restart stock-collector
 wait_stock status invalid_credentials
+wait_stock quote_state unavailable
 wait_rows "$((before + 2))"
 [[ $(compose ps -q collector) == "$collector_id" ]]
 printf '%s\n' 'TEST-DOUBLE' > "$COLLECTOR_DIR/stock-config/tickflow.key"
 compose restart stock-collector
 wait_stock snapshots_written 1
 wait_stock succeeded 1
+wait_stock quote_state complete
+wait_stock source_fresh True
 before=$(rows)
 compose stop --timeout 60 collector
 [[ $(docker inspect -f '{{.State.ExitCode}}' "$collector_id") == 0 ]]

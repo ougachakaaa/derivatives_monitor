@@ -11,6 +11,11 @@ from pathlib import Path
 from .calendar import shanghai_time
 
 FIELDS = ("last_price", "prev_close", "open", "high", "low", "volume", "amount")
+FUTURE_TOLERANCE_MS = 1000
+UNUSABLE_QUALITY = {
+    "source_time_missing_or_invalid", "future_source_time", "stale", "source_suspended",
+    "unexpected_region", "missing_symbol", "ambiguous_response", "invalid_last_price",
+}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS batches (
     id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, symbols TEXT NOT NULL,
@@ -50,6 +55,14 @@ def number(value, field):
     return float(value) if math.isfinite(value) else None
 
 
+def stale_after_ms(interval_ms):
+    return max(120_000, 2 * interval_ms)
+
+
+def usable_quote(last_price, quality):
+    return last_price is not None and last_price > 0 and UNUSABLE_QUALITY.isdisjoint(quality)
+
+
 def prepare_quote(row, received_ms, day, stale_ms):
     stamp = clock_value(row.get("timestamp"))
     source_day = shanghai_time(stamp).strftime("%Y%m%d") if stamp is not None else None
@@ -59,7 +72,7 @@ def prepare_quote(row, received_ms, day, stale_ms):
     quality = []
     if stamp is None:
         quality.append("source_time_missing_or_invalid")
-    elif stamp > received_ms + 1000:
+    elif stamp > received_ms + FUTURE_TOLERANCE_MS:
         quality.append("future_source_time")
     elif source_day != day or received_ms - stamp > stale_ms:
         quality.append("stale")
@@ -67,6 +80,8 @@ def prepare_quote(row, received_ms, day, stale_ms):
         quality.append("source_suspended")
     if any(value is None for value in values):
         quality.append("missing_or_invalid_fields")
+    if values[0] is None or values[0] <= 0:
+        quality.append("invalid_last_price")
     if row.get("region") != "CN":
         quality.append("unexpected_region")
     signature = json.dumps([stamp, session, row.get("region") == "CN", *values], separators=(",", ":"))
@@ -118,8 +133,11 @@ class DayStore:
                outcome="ok", http_status=200, retry_until_ms=None):
         by_symbol = {}
         multiple = set()
+        unknown_rows = 0
+        observations = {}
         for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+            if not isinstance(row, dict) or row.get("symbol") not in symbols:
+                unknown_rows += 1
                 continue
             symbol = row["symbol"]
             if symbol in by_symbol:
@@ -128,25 +146,34 @@ class DayStore:
                 by_symbol[symbol] = row
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if self.db.execute("SELECT outcome FROM batches WHERE id=?", (batch_id,)).fetchone()[0] != "reserved":
+            batch = self.db.execute("SELECT requested_ms,outcome FROM batches WHERE id=?", (batch_id,)).fetchone()
+            if batch["outcome"] != "reserved":
                 return
             if outcome == "ok":
                 for symbol in symbols:
-                    self.record(batch_id, symbol, by_symbol.get(symbol), symbol in multiple,
-                                received_ms, max(120_000, 2 * interval_ms))
+                    observations[symbol] = self.record(batch_id, symbol, by_symbol.get(symbol),
+                                                       symbol in multiple, received_ms,
+                                                       stale_after_ms(interval_ms))
+            committed_ms = committed_clock()
             self.db.execute(
                 """UPDATE batches SET received_ms=?,committed_ms=?,outcome=?,http_status=?,retry_until_ms=?
                    WHERE id=?""",
-                (received_ms, committed_clock(), outcome, http_status, retry_until_ms, batch_id),
+                (received_ms, committed_ms, outcome, http_status, retry_until_ms, batch_id),
             )
+        return {"id": batch_id, "outcome": outcome, "http_status": http_status,
+                "requested_ms": batch["requested_ms"], "received_ms": received_ms,
+                "committed_ms": committed_ms, "empty": outcome == "ok" and not rows,
+                "unknown_rows": unknown_rows, "observations": observations}
 
     def record(self, batch_id, symbol, row, multiple, received_ms, stale_ms):
         quote_id = None
+        source_ms = last_price = None
         if row is None or multiple:
             disposition = "ambiguous_response" if multiple else "missing_symbol"
             quality = [disposition]
         else:
             facts, quality = prepare_quote(row, received_ms, self.day, stale_ms)
+            source_ms, _, _, last_price, *_ = facts
             existing = self.db.execute(
                 "SELECT id FROM quotes WHERE symbol=? AND signature=?", (symbol, facts[-1])
             ).fetchone()
@@ -166,6 +193,8 @@ class DayStore:
                 ).lastrowid
         self.db.execute("INSERT INTO observations VALUES(?,?,?,?,?)",
                         (batch_id, symbol, quote_id, disposition, json.dumps(quality)))
+        return {"disposition": disposition, "quality": quality, "source_ms": source_ms,
+                "valid": usable_quote(last_price, quality)}
 
     def recover(self):
         with self.db:
@@ -211,6 +240,7 @@ def status_for(path):
     with read_only(path) as db:
         result = dict(db.execute(
             """SELECT COUNT(*) AS attempted, COUNT(CASE WHEN outcome='ok' THEN 1 END) AS succeeded,
+                      COUNT(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 END) AS http_succeeded,
                       COUNT(CASE WHEN outcome NOT IN ('ok','reserved','interrupted') THEN 1 END) AS failed,
                       COUNT(CASE WHEN outcome IN ('reserved','interrupted') THEN 1 END) AS uncertain,
                       MAX(requested_ms) AS last_request_ms,

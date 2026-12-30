@@ -22,7 +22,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("x-api-key") != "TEST-DOUBLE":
             self.send_error(401)
             return
-        body = json.dumps({"data": [{"symbol": symbol, "region": "CN", "timestamp": session_start,
+        # Pin the first authorized quote across restarts so this fixture is a duplicate.
+        # Time spent building images or checking CTP before authentication cannot age it.
+        source_time = Path("/stock-data/test-source-time")
+        if not source_time.exists():
+            source_time.write_text(str(app.wall_ms()))
+        timestamp = int(source_time.read_text())
+        body = json.dumps({"data": [{"symbol": symbol, "region": "CN", "timestamp": timestamp,
                                      "last_price": 10, "volume": 200, "amount": 2000}
                                     for symbol in request["symbols"]]}).encode()
         self.send_response(200)
