@@ -381,6 +381,8 @@ def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_ba
                                     ("reserved", "interrupted") else None,
                                     "requested_ms": batch["requested_ms"], "received_ms": batch["received_ms"],
                                     "committed_ms": batch["committed_ms"], "returned_symbols": returned,
+                                    "response_row_count": batch["response_row_count"]
+                                    if outcome == "ok" and "response_row_count" in batch.keys() else None,
                                     "valid_quotes": valid_quotes})
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError):
         return dict(result, status="unavailable")

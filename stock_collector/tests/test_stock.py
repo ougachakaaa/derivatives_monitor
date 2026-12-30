@@ -4,6 +4,7 @@ from datetime import datetime
 import io
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -307,6 +308,24 @@ class StockTest(unittest.TestCase):
         self.assertIn("missing_symbol", output.getvalue())
         self.assertIn("CNY,unknown,unknown", output.getvalue())
         self.assertNotIn("TEST-DOUBLE", output.getvalue())
+
+    def test_legacy_batch_rows_keep_unknown_response_counts(self):
+        store = DayStore(self.day)
+        old = store.reserve("test-double", SYMBOLS, NOW, 60_000)
+        store.finish(old, NOW, lambda: NOW, SYMBOLS, [], 60_000)
+        store.close()
+        with sqlite3.connect(self.day) as db:
+            db.execute("ALTER TABLE batches DROP COLUMN response_row_count")
+        db.close()
+        store = DayStore(self.day)
+        self.addCleanup(store.close)
+        newer = store.reserve("test-double", SYMBOLS, NOW + 60_000, 60_000)
+        store.finish(newer, NOW + 60_000, lambda: NOW + 60_000, SYMBOLS,
+                     [self.record(stamp=NOW + 60_000), {"symbol": "UNKNOWN"}], 60_000)
+        self.assertEqual([row[0] for row in store.db.execute(
+            "SELECT response_row_count FROM batches ORDER BY id")], [None, 2])
+        evidence = stock_evidence(self.directory, self.day.stem, NOW * 1000, timeline=True)
+        self.assertEqual([batch["response_row_count"] for batch in evidence["timeline"]], [None, 2])
 
     def test_interrupted_recovery_and_atomic_idempotent_finish(self):
         store = DayStore(self.day)

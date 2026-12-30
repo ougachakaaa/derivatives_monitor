@@ -20,7 +20,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS batches (
     id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, symbols TEXT NOT NULL,
     requested_ms INTEGER NOT NULL, received_ms INTEGER, committed_ms INTEGER,
-    outcome TEXT NOT NULL, http_status INTEGER, retry_until_ms INTEGER
+    outcome TEXT NOT NULL, http_status INTEGER, retry_until_ms INTEGER,
+    response_row_count INTEGER CHECK(response_row_count >= 0)
 );
 CREATE TABLE IF NOT EXISTS quotes (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL DEFAULT 'TickFlow',
@@ -129,6 +130,11 @@ class DayStore:
                 self.db.executescript("BEGIN;\n" + SCHEMA + "\nCOMMIT;")
             elif version != 1:
                 raise sqlite3.DatabaseError("unsupported stock version")
+            elif not any(column["name"] == "response_row_count"
+                         for column in self.db.execute("PRAGMA table_info(batches)")):
+                # An additive field preserves both old rows and the v1 rollback reader.
+                self.db.execute("ALTER TABLE batches ADD COLUMN response_row_count INTEGER "
+                                "CHECK(response_row_count >= 0)")
         except Exception:
             self.close()
             raise
@@ -177,13 +183,16 @@ class DayStore:
                                                        stale_after_ms(interval_ms))
             committed_ms = committed_clock()
             self.db.execute(
-                """UPDATE batches SET received_ms=?,committed_ms=?,outcome=?,http_status=?,retry_until_ms=?
+                """UPDATE batches SET received_ms=?,committed_ms=?,outcome=?,http_status=?,retry_until_ms=?,
+                                      response_row_count=?
                    WHERE id=?""",
-                (received_ms, committed_ms, outcome, http_status, retry_until_ms, batch_id),
+                (received_ms, committed_ms, outcome, http_status, retry_until_ms,
+                 len(rows) if outcome == "ok" else None, batch_id),
             )
         return {"id": batch_id, "outcome": outcome, "http_status": http_status,
                 "requested_ms": batch["requested_ms"], "received_ms": received_ms,
                 "committed_ms": committed_ms, "empty": outcome == "ok" and not rows,
+                "response_row_count": len(rows) if outcome == "ok" else None,
                 "unknown_rows": unknown_rows, "observations": observations}
 
     def record(self, batch_id, symbol, row, multiple, received_ms, stale_ms):
