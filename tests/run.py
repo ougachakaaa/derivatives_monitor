@@ -88,7 +88,8 @@ def profiles(profile):
                    step('deploy', [sys.executable, 'collector/tests/deploy_test.py']),
                    step('stock-collector', [sys.executable, '-m', 'unittest', 'discover',
                                             '-s', 'stock_collector/tests', '-v']),
-                   step('verify', [sys.executable, '-m', 'unittest', 'tests.test_verify_market', '-v']),
+                   step('verify', [sys.executable, '-m', 'unittest',
+                                   'tests.test_verify_market', 'tests.test_live_evidence', '-v']),
                    step('react', ['npm', 'test'], ROOT / 'dashboard', requires=['node', ROOT / 'dashboard/node_modules/.bin/vitest']),
                    step('frontend-build', ['npm', 'run', 'build'], ROOT / 'dashboard', requires=['node'])]
     else:

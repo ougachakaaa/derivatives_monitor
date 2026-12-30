@@ -63,6 +63,27 @@ def usable_quote(last_price, quality):
     return last_price is not None and last_price > 0 and UNUSABLE_QUALITY.isdisjoint(quality)
 
 
+def observation_quality(row, day, interval_seconds=None):
+    """Check persisted quote quality using its original receive time."""
+    quality = json.loads(row["quality"])
+    if not isinstance(quality, list) or any(not isinstance(item, str) for item in quality):
+        raise ValueError("invalid observation quality")
+    if row["quote_id"] is None:
+        return quality
+    source = clock_value(row["source_ms"])
+    received = clock_value(row["received_ms"])
+    if source is None or received is None:
+        quality.append("source_time_missing_or_invalid")
+    elif source > received + FUTURE_TOLERANCE_MS:
+        quality.append("future_source_time")
+    elif (shanghai_time(source).strftime("%Y%m%d") != day or row["source_day"] != day
+          or (interval_seconds is not None and received - source > stale_after_ms(interval_seconds * 1000))):
+        quality.append("stale")
+    if number(row["last_price"], "last_price") in (None, 0):
+        quality.append("invalid_last_price")
+    return sorted(set(quality))
+
+
 def prepare_quote(row, received_ms, day, stale_ms):
     stamp = clock_value(row.get("timestamp"))
     source_day = shanghai_time(stamp).strftime("%Y%m%d") if stamp is not None else None
@@ -273,9 +294,15 @@ ORDER BY b.id, o.symbol
 """
 
 
-def export(path: Path, output):
+def export(path: Path, output, *, lower_batch=0, upper_batch=2**63 - 1):
     with read_only(path) as db:
-        rows = db.execute(EXPORT)
-        writer = csv.writer(output, lineterminator="\n")
-        writer.writerow([column[0] for column in rows.description])
-        writer.writerows(rows)
+        export_rows(db, output, lower_batch=lower_batch, upper_batch=upper_batch)
+
+
+def export_rows(db, output, *, lower_batch, upper_batch):
+    projection, order = EXPORT.rsplit("ORDER BY", 1)
+    rows = db.execute(projection + "WHERE b.id>? AND b.id<=? ORDER BY" + order,
+                      (lower_batch, upper_batch))
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow([column[0] for column in rows.description])
+    writer.writerows(rows)

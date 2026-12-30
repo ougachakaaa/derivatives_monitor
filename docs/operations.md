@@ -52,11 +52,11 @@ deployment_sha=$(git rev-parse HEAD)
 
 Windows 浏览器核对 Dashboard 根页面、`/healthz`、同源 `/api/health` 与 Query 的 `/docs`。日常 `stop` 正常停止一个容器，原有库、WAL 和 flow 保持原位。 `verify YYYYMMDD` 是宿主只读校验，繁忙交易时段使用轻量的 `status` 和按窗口采样的 `evidence`。Collector 失效后用 `watchdog_runtime_failed`、新 PID、Run、订阅和 `bar_commit` 对账，恢复参数见 [Docker heartbeat 自动恢复](contracts/deployment.md#docker-heartbeat-recovery)。
 
-旧五服务迁移使用 `./scripts/deploy.sh cutover "$deployment_sha" "$rollback_folder"`。该入口检查盘后日历、宿主时钟与近期尾盘提交，比较两次水位后保存旧容器、镜像、挂载、旧版 Compose 和部署脚本。停止旧 writer 并验证文件锁后才启动统一镜像。此前 CTP 已登录时，切换完成还需观察新 Run 登录及订阅回执。失败时先停止新 writer，再按记录中的容器 ID 恢复旧版。已完成切换后如需在维护窗口恢复，运行 `./scripts/deploy.sh rollback "$rollback_folder/rollback.json"`。旧容器保持停止且禁用自动启动以供该命令恢复。同一场维护窗口回滚后重试时，可向 `cutover` 传入先前的 `rollback.json`，用已验证的日库指纹重新核对关闭日库水位。恢复记录含宿主路径，应保存在本机。
+旧五服务迁移使用 `./scripts/deploy.sh cutover "$deployment_sha" "$rollback_folder"`。该入口检查盘后日历、宿主时钟与近期尾盘提交，比较两次水位后保存旧容器、镜像、挂载、旧版 Compose 和部署脚本。停止旧 writer 并验证文件锁后才启动统一镜像。切换前需要完整的旧 CTP 会话证据。新 Run 的验收条件见[部署契约](contracts/deployment.md#正式切换验收)。失败时先停止新 writer，再按记录中的容器 ID 恢复旧版。已完成切换后如需在维护窗口恢复，运行 `./scripts/deploy.sh rollback "$rollback_folder/rollback.json"`。旧容器保持停止且禁用自动启动以供该命令恢复。同一场维护窗口回滚后重试时，可向 `cutover` 传入先前的 `rollback.json`，用已验证的日库指纹重新核对关闭日库水位。恢复记录含宿主路径，应保存在本机。
 
 ### 双源状态与股票更新
 
-`./scripts/deploy.sh evidence YYYYMMDD SINCE_US` 给出指定交易日与提交窗口的证据。 `./scripts/deploy.sh sample YYYYMMDD` 在 0、5、10 分钟采样，输出容器、进程、水位、资源、两个数据源和股票 CSV 对账。需在有效交易窗口运行，分别核对同一新镜像的 CTP 回调、15 秒 Bar 和股票有效观测、持久快照增量。可将 JSON 行保留在本机用于证据摘要。
+`./scripts/deploy.sh evidence YYYYMMDD SINCE_US` 给出指定交易日和起始提交时间的只读证据。`./scripts/deploy.sh sample YYYYMMDD` 默认采样 15 分钟，传入 `600` 可采样 10 分钟。以北京时间选取双源重叠的连续交易时段，将 JSON 行保存到本机。终码 2 与 `PENDING_TRADING_WINDOW` 表示日历窗口不合格，终码 3 表示证据尚未达到双源连续性条件。判定和对账口径见[现场证据](verification.md#双源盘中取证)。
 
 股票 Key 或配置更新后运行 `./scripts/deploy.sh stock-restart`。CSV 导出及本机凭据位置见[股票采集手册](../stock_collector/README.md)。
 

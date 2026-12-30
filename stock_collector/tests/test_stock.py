@@ -160,15 +160,20 @@ class StockTest(unittest.TestCase):
         self.assertTrue(state["source_available"])
         self.assertFalse(state["source_fresh"])
         self.assertEqual(state["latest_batch"]["stale_symbols"], 2)
-        evidence = stock_evidence(self.directory, self.day.stem, stamp * 1000)["symbols"][SYMBOLS[0]]
-        self.assertEqual((evidence["reserved"], evidence["valid_observations"], evidence["new_rows"]), (3, 3, 1))
-        self.assertEqual(evidence["observations"]["duplicate"], 2)
+        evidence = stock_evidence(self.directory, self.day.stem, stamp * 1000)
+        self.assertTrue(evidence["cross_run"])
+        self.assertEqual(evidence["symbols"], {})
+        segments = [segment["symbols"][SYMBOLS[0]] for segment in evidence["segments"]]
+        self.assertEqual([(row["reserved"], row["valid_observations"], row["new_rows"])
+                          for row in segments], [(1, 1, 1), (1, 1, 0), (1, 1, 0)])
+        self.assertEqual(sum(row["observations"]["duplicate"] for row in segments), 2)
         output = io.StringIO()
         export(self.day, output)
         records = [row for row in csv.DictReader(io.StringIO(output.getvalue())) if row["symbol"] == SYMBOLS[0]]
-        self.assertEqual(len(records), evidence["valid_observations"])
-        self.assertEqual(sum(row["disposition"] in ("new", "revision") for row in records), evidence["new_rows"])
-        self.assertEqual(int(records[-1]["source_ms"]), evidence["last_source_ms"])
+        self.assertEqual(len(records), sum(row["valid_observations"] for row in segments))
+        self.assertEqual(sum(row["disposition"] in ("new", "revision") for row in records),
+                         sum(row["new_rows"] for row in segments))
+        self.assertEqual(int(records[-1]["source_ms"]), segments[-1]["last_source_ms"])
 
     def test_source_time_quality_distinguishes_stale_from_invalid(self):
         cases = ((NOW - 120_001, "stale", "stale"),

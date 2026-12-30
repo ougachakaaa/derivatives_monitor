@@ -1,21 +1,44 @@
-"""Collect three read-only samples from one deployed release and reconcile stock CSV."""
+"""Read-only production samples with separate continuity and evidence gates."""
 import argparse
+from collections import Counter
+from contextlib import contextmanager
 import csv
+from datetime import timedelta
 from io import StringIO
 import json
 from pathlib import Path
-import shutil
+import re
+import sqlite3
+import statistics
+from math import ceil
 import subprocess
+import tempfile
 import time
 
 from data_provider.errors import DataProviderError
+from data_provider.market_calendar import INDEX_PRODUCTS, sessions
+from data_provider.runtime_status import CURRENT_COUNTERS
 from data_provider.storage import Store
 from scripts import collection_status as status
-from stock_collector.store import export, read_only
+from stock_collector.__main__ import config as read_stock_config
+from stock_collector.calendar import session_state
+from stock_collector.store import export_rows, read_only
+
+
+IDENTITY_FORMAT = ('{{.Id}} {{.Image}} {{.Config.Image}} {{.State.StartedAt}} {{.RestartCount}} '
+                   '{{index .Config.Labels "org.opencontainers.image.revision"}} '
+                   '{{index .Config.Labels "com.docker.compose.project"}} '
+                   '{{index .Config.Labels "com.docker.compose.service"}}')
+EMPTY_WATERMARK = (0, 0, None)
+STOCK_CSV_FIELDS = (
+    "batch_id run_id requested_ms received_ms committed_ms outcome http_status symbol disposition quality "
+    "source exchange trading_day source_day source_ms source_session last_price prev_close open high low "
+    "volume amount price_unit volume_unit amount_unit"
+).split()
 
 
 def docker(*args):
-    return subprocess.check_output(("docker", *args), text=True, timeout=15).strip()
+    return subprocess.check_output(("docker", *args), text=True, timeout=20).strip()
 
 
 def watermarks(directory, day):
@@ -31,56 +54,375 @@ def watermarks(directory, day):
         with read_only(path) as db:
             db.execute("BEGIN")
             result["stock"] = tuple(db.execute("SELECT COUNT(*),MAX(id) FROM quotes").fetchone())
-            result["batches"] = tuple(db.execute(
-                "SELECT COUNT(*),MAX(id),MAX(committed_ms) FROM batches").fetchone())
+            count, last_id, commit, completed = db.execute("""
+                SELECT COUNT(*),MAX(id),MAX(committed_ms),
+                       MAX(CASE WHEN committed_ms IS NOT NULL THEN id END) FROM batches
+                """).fetchone()
+            result["batches"] = (count, last_id, commit)
+            result["stock_completed_batch_id"] = completed or 0
     return result
 
 
-def reconcile_stock(directory, day):
+def reconcile_stock(directory, day, *, lower_batch=0, upper_batch=2**63 - 1):
     path = directory / "stock-data" / (day + ".sqlite")
     if not path.is_file():
         return {"status": "no_stock_day"}
-    for _ in range(3):
-        before = watermarks(directory, day)
-        buffer = StringIO()
-        export(path, buffer)
-        buffer.seek(0)
-        rows = list(csv.DictReader(buffer))
+    try:
         with read_only(path) as db:
-            expected = set(tuple(row) for row in db.execute("""
-                SELECT b.id, o.symbol, o.disposition, q.source_ms, q.last_price, b.committed_ms
+            db.execute("BEGIN")
+            buffer = StringIO()
+            export_rows(db, buffer, lower_batch=lower_batch, upper_batch=upper_batch)
+            expected = Counter(tuple("" if value is None else str(value) for value in row)
+                               for row in db.execute("""
+                SELECT b.id,b.run_id,b.requested_ms,b.received_ms,b.committed_ms,b.outcome,b.http_status,
+                       o.symbol,o.disposition,o.quality,q.source,q.exchange,q.trading_day,q.source_day,
+                       q.source_ms,q.source_session,q.last_price,q.prev_close,q.open,q.high,q.low,q.volume,
+                       q.amount,q.price_unit,q.volume_unit,q.amount_unit
                 FROM batches b LEFT JOIN observations o ON o.batch_id=b.id
-                LEFT JOIN quotes q ON q.id=o.quote_id
-            """))
-        after = watermarks(directory, day)
-        if (before["batches"], before["stock"]) == (after["batches"], after["stock"]):
-            actual = {(int(row["batch_id"]), row["symbol"] or None, row["disposition"] or None,
-                       int(row["source_ms"]) if row["source_ms"] else None,
-                       float(row["last_price"]) if row["last_price"] else None,
-                       int(row["committed_ms"]) if row["committed_ms"] else None) for row in rows}
-            return {"status": "matched" if actual == expected and len(rows) == len(expected) else "mismatch",
-                    "csv_rows": len(rows), "sqlite_rows": len(expected)}
-    return {"status": "retry_concurrent_write"}
+                LEFT JOIN quotes q ON q.id=o.quote_id WHERE b.id>? AND b.id<=?
+                """, (lower_batch, upper_batch)))
+            buffer.seek(0)
+            reader = csv.reader(buffer)
+            fields = next(reader, [])
+            actual = Counter(map(tuple, reader))
+    except (OSError, sqlite3.Error, ValueError, csv.Error):
+        return {"status": "unavailable"}
+    return {"status": "matched" if fields == STOCK_CSV_FIELDS and actual == expected else "mismatch",
+            "lower_batch_exclusive": lower_batch, "upper_batch_inclusive": upper_batch,
+            "csv_rows": sum(actual.values()), "sqlite_rows": sum(expected.values()),
+            "missing_rows": sum((expected - actual).values()), "extra_rows": sum((actual - expected).values())}
 
 
-def sample(directory, day, cid, since):
-    store = Store(directory / "data")
-    runtime = status.ctp_runtime(store.directory)
-    listing = status.ctp_coverage(store)
+def ctp_observation(store, day):
+    for _ in range(4):
+        runtime = status.ctp_runtime(store.directory)
+        listing = status.ctp_coverage(store) if runtime else None
+        subscription = status.ctp_subscription(runtime, listing, day)
+        if subscription not in ("runtime_unknown", "universe_unknown"):
+            break
+        time.sleep(.12)
     row = status.ctp_status(store, day, runtime, listing)
-    return {
-        "observed_at": status.datetime.now(status.SHANGHAI).isoformat(),
-        "container": docker("inspect", "--format",
-                            "{{.Id}} {{.Image}} {{.Config.Image}} {{.State.StartedAt}} {{.RestartCount}}", cid),
-        "processes": json.loads(docker("exec", cid, "/usr/bin/python3", "/opt/deployment/container_runtime.py", "status")),
-        "resources": json.loads(docker("stats", "--no-stream", "--format", "{{json .}}", cid)),
-        "disk_free_bytes": shutil.disk_usage(directory).free,
-        "watermarks": watermarks(directory, day),
-        "ctp": row,
-        "ctp_evidence": status.ctp_evidence(store, day, since, runtime, listing),
-        "stock": status.stock_status(directory / "stock-data"),
-        "stock_evidence": status.stock_evidence(directory / "stock-data", day, since),
-    }
+    row["subscription_state"] = subscription
+    row["universe_generation"] = listing["generation"] if listing else None
+    row["listing_complete"] = listing["listing_complete"] if listing else None
+    row["listing_groups"] = listing["groups"] if listing else None
+    row["counters"] = {key: runtime[0][key] for key in CURRENT_COUNTERS} if row["heartbeat_current"] else {}
+    row["instruments"] = {item["instrument_id"]: {
+        key: item[key] for key in ("ticks_received", "callbacks_accepted", "bars_written", "late_callbacks")}
+        for item in runtime[1]} if row["heartbeat_current"] else {}
+    return row
+
+
+def sample(directory, day, cid):
+    store = Store(directory / "data")
+    container = docker("inspect", "--format", IDENTITY_FORMAT, cid)
+    processes = json.loads(docker("exec", cid, "/usr/bin/python3", "/opt/deployment/container_runtime.py", "status"))
+    ctp = ctp_observation(store, day)
+    stock = status.stock_status(directory / "stock-data")
+    try:
+        enabled, symbols, interval = read_stock_config(directory / "stock-config/config.json")
+        config = {"enabled": enabled, "symbols": symbols, "interval_seconds": interval // 1000}
+    except (OSError, ValueError):
+        config = None
+    marks = watermarks(directory, day)
+    # A missing requested-day file is a known zero only while the file still does not exist.
+    if marks["ctp"] is None and not (store.directory / f"{day}.sqlite").exists():
+        marks["ctp"] = EMPTY_WATERMARK
+    return {"observed_us": time.time_ns() // 1000, "container": container,
+            "processes": processes, "watermarks": marks, "ctp": ctp, "stock": stock, "stock_config": config}
+
+
+def valid_counter(value):
+    return type(value) is int and value >= 0
+
+
+def run_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+def identity(row, role):
+    fields = row["container"].split()
+    process = row["processes"].get(role, {})
+    if (len(fields) != 8 or not re.fullmatch(r"[0-9a-f]{64}", fields[0])
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields[1])
+            or not re.fullmatch(r"[0-9a-f]{40}", fields[5])
+            or not fields[2].endswith(":" + fields[5])
+            or not fields[4].isdigit() or fields[7] != "monitor"):
+        return None
+    try:
+        docker_started = re.sub(r"(\.\d{6})\d+(?=Z$)", r"\1", fields[3])
+        if docker_started.endswith("Z"):
+            docker_started = docker_started[:-1] + "+00:00"
+        started = status.datetime.fromisoformat(docker_started)
+    except ValueError:
+        return None
+    pid, started_us = process.get("pid"), process.get("started_us")
+    if (started.tzinfo is None or not valid_counter(pid) or not pid
+            or not valid_counter(started_us) or not started_us or process.get("state") != "running"):
+        return None
+    # Docker can publish StartedAt just after the already running init spawns its children.
+    if not int(started.timestamp() * 1_000_000) - 5_000_000 <= started_us <= row["observed_us"]:
+        return None
+    source = row["ctp" if role == "collector" else "stock"]
+    as_of = source.get("publication_us") if role == "collector" else source.get("heartbeat_ms")
+    if role == "stock" and valid_counter(as_of):
+        as_of *= 1000
+    if (not run_id(source.get("run_id")) or source.get("heartbeat_current") is not True
+            or not valid_counter(as_of)
+            or not started_us - (999 if role == "stock" else 0) <= as_of <= row["observed_us"]
+            or row["observed_us"] - as_of > (10_000_000 if role == "collector" else 30_000_000)):
+        return None
+    if role == "collector":
+        watchdog = process.get("watchdog", "").split()
+        if f'run_id={source["run_id"]}' not in watchdog:
+            return None
+        return (*fields, pid, started_us, source["run_id"])
+    symbols, interval = source.get("symbols"), source.get("interval_seconds")
+    if (not isinstance(symbols, list) or not symbols
+            or not all(isinstance(symbol, str) and symbol for symbol in symbols)
+            or len(set(symbols)) != len(symbols) or not valid_counter(interval) or not interval):
+        return None
+    config = row.get("stock_config")
+    if (not config or not config["enabled"] or sorted(config["symbols"]) != sorted(symbols)
+            or config["interval_seconds"] != interval):
+        return None
+    return (*fields, pid, started_us, source["run_id"], tuple(sorted(symbols)), interval)
+
+
+def monotone(before, after, keys):
+    return all(valid_counter(before.get(key)) and valid_counter(after.get(key))
+               and before[key] <= after[key] for key in keys)
+
+
+def ctp_delta(first, last):
+    a, b = first["ctp"], last["ctp"]
+    if not monotone(a["counters"], b["counters"], CURRENT_COUNTERS):
+        return None
+    left, right = a["instruments"], b["instruments"]
+    if not left or left.keys() != right.keys() or any(
+            not monotone(left[code], right[code], ("ticks_received", "callbacks_accepted",
+                                                 "bars_written", "late_callbacks")) for code in left):
+        return None
+    products = {product: {"callbacks": 0, "accepted": 0, "active": [], "no_push": []}
+                for product in INDEX_PRODUCTS}
+    for code, current in right.items():
+        match = status.match_id(code)
+        if not match or match[1] not in products:
+            return None
+        previous = left[code]
+        tick_delta = current["ticks_received"] - previous["ticks_received"]
+        item = products[match[1]]
+        item["callbacks"] += tick_delta
+        item["accepted"] += current["callbacks_accepted"] - previous["callbacks_accepted"]
+        item["active" if tick_delta else "no_push"].append(code)
+    return {"counters": {key: b["counters"][key] - a["counters"][key] for key in sorted(CURRENT_COUNTERS)},
+            "products": products}
+
+
+def stable(samples, role):
+    if len(samples) < 3:
+        return False
+    identities = [identity(row, role) for row in samples]
+    if not identities[0] or any(current != identities[0] for current in identities):
+        return False
+    key, field = ("ctp", "publication_us") if role == "collector" else ("stock", "heartbeat_ms")
+    return all(a[key][field] < b[key][field] for a, b in zip(samples, samples[1:]))
+
+
+def interval_evidence(directory, day, a, b, event_window, ctp_stable):
+    left, right = a["watermarks"], b["watermarks"]
+    result = {"start_us": a["observed_us"], "end_us": b["observed_us"],
+              "ctp_delta": ctp_delta(a, b) if ctp_stable else None}
+    ctp_lower, ctp_upper = left.get("ctp"), right.get("ctp")
+    if ctp_lower is not None and ctp_upper is not None:
+        storage, products = status.market_evidence(
+            Store(directory / "data"), day, a["observed_us"], until=b["observed_us"],
+            lower_id=ctp_lower[1] or 0, upper_id=ctp_upper[1] or 0, event_window=event_window)
+        result["ctp_bars"] = {"storage": storage, "products": products,
+                              "before": ctp_lower, "after": ctp_upper}
+    stock_request_lower = left.get("batches", EMPTY_WATERMARK)[1] or 0
+    stock_lower = left.get("stock_completed_batch_id", 0)
+    stock_upper = right.get("batches", EMPTY_WATERMARK)[1] or 0
+    result["stock"] = status.stock_evidence(
+        directory / "stock-data", day, a["observed_us"], until=b["observed_us"],
+        lower_batch=stock_lower, upper_batch=stock_upper, lower_request_batch=stock_request_lower,
+        upper_completed_batch=right.get("stock_completed_batch_id", 0),
+        lower_quote=left.get("stock", (0, 0))[1] or 0,
+        upper_quote=right.get("stock", (0, 0))[1] or 0, current=b["stock"])
+    result["stock"]["quote_rows_delta"] = right.get("stock", (0,))[0] - left.get("stock", (0,))[0]
+    result["stock"]["sample_run_changed"] = a["stock"].get("run_id") != b["stock"].get("run_id")
+    result["stock"]["sample_symbols_changed"] = set(a["stock"].get("symbols") or ()) != set(
+        b["stock"].get("symbols") or ())
+    result["stock"]["sample_interval_changed"] = (
+        a["stock"].get("interval_seconds") != b["stock"].get("interval_seconds"))
+    result["stock_csv"] = reconcile_stock(directory, day, lower_batch=stock_lower,
+                                          upper_batch=right.get("stock_completed_batch_id", 0))
+    return result
+
+
+def bars_sufficient(window, run):
+    bars = window.get("ctp_bars")
+    if not bars:
+        return False
+    storage = bars["storage"]
+    count = storage.get("window_rows", 0)
+    return (storage["status"] == "read" and count > 0 and storage["runs"] == {run: count}
+            and count == bars["after"][0] - bars["before"][0]
+            and not storage["unexpected_rows"] and not storage["outside_session_rows"]
+            and not storage["future_event_rows"]
+            and all(bars["products"][product].get("bar_count", 0) > 0 for product in INDEX_PRODUCTS))
+
+
+def stock_continuous(windows, samples):
+    if len(windows) < 2:
+        return False
+    symbols = samples[0]["stock"]["symbols"]
+    previous_sources = {}
+    for window in windows:
+        evidence = window["stock"]
+        rows = evidence["symbols"]
+        if (evidence["status"] != "read" or evidence["cross_run"] or evidence["cross_symbols"]
+                or window["stock_csv"]["status"] != "matched" or set(rows) != set(symbols)
+                or sum(row["new_rows"] for row in rows.values()) != evidence.get("quote_rows_delta", 0)):
+            return False
+        for symbol, row in rows.items():
+            first, last = row["first_valid_source_ms"], row["last_valid_source_ms"]
+            new_source = row["last_new_valid_source_ms"]
+            if not new_source or not first or not last or first >= last:
+                return False
+            if new_source <= previous_sources.get(symbol, 0):
+                return False
+            previous_sources[symbol] = last
+    return True
+
+
+def summarize(directory, day, samples, event_window, project_events):
+    pairs = list(zip(samples, samples[1:]))
+    stable_ctp = stable(samples, "collector") and all(ctp_delta(a, b) is not None for a, b in pairs)
+    stable_stock = stable(samples, "stock")
+    windows = [interval_evidence(directory, day, a, b, event_window, stable_ctp) for a, b in pairs]
+    connected = all(row["ctp"]["heartbeat_current"] and row["ctp"]["connected"] and row["ctp"]["logged_in"]
+                    for row in samples)
+    subscribed = all(row["ctp"]["subscription_state"] == "complete" for row in samples)
+    callbacks = stable_ctp and all(
+        all(group["accepted"] > 0 for group in window["ctp_delta"]["products"].values()) for window in windows)
+    bars = stable_ctp and all(bars_sufficient(window, samples[0]["ctp"]["run_id"]) for window in windows)
+    start, end = samples[0]["observed_us"], samples[-1]["observed_us"]
+    elapsed = end - start
+    in_session = event_window is not None and event_window[0] <= start < end < event_window[1]
+    scope_ok = project_events == [] and in_session and elapsed >= 600_000_000
+    uninterrupted = stable_ctp and all(not window["ctp_delta"]["counters"]["disconnections"]
+                                       for window in windows)
+    ctp_live = scope_ok and connected and subscribed and callbacks and bars and uninterrupted
+    stock_live = (scope_ok and stable_stock and all(
+        row["stock"].get("credentials_configured") is True for row in samples)
+        and stock_continuous(windows, samples))
+    increments = {key: sum(window["ctp_delta"]["counters"][key] for window in windows)
+                  for key in sorted(CURRENT_COUNTERS)} if stable_ctp else {}
+    return {"stable_ctp_identity": stable_ctp, "stable_stock_identity": stable_stock, "ctp_increment": increments,
+            "ctp_connected_and_logged_in": connected, "ctp_subscription_complete": subscribed,
+            "ctp_callbacks_continuous": callbacks, "ctp_bar_commits_continuous": bars,
+            "ctp_connection_uninterrupted": uninterrupted, "ctp_evidence_sufficient": ctp_live,
+            "stock_evidence_sufficient": stock_live, "dual_source_continuity_verified": ctp_live and stock_live,
+            "elapsed_us": elapsed, "continuous_session": in_session, "project_lifecycle_events": project_events,
+            "windows": windows}
+
+
+def session_window(day, start, finish):
+    if any(point.strftime("%Y%m%d") != day or session_state(point) != "continuous"
+           for point in (start, finish)):
+        return None
+    # Both points must be in the same A-share segment.
+    if (start.hour < 12) != (finish.hour < 12):
+        return None
+    stocks_open = start.replace(hour=9 if start.hour < 12 else 13,
+                               minute=30 if start.hour < 12 else 0, second=0, microsecond=0)
+    stocks_close = start.replace(hour=11 if start.hour < 12 else 14,
+                                minute=30 if start.hour < 12 else 57, second=0, microsecond=0)
+    markets = [row for row in sessions(start, "CFFEX")["markets"] if row["product"] in INDEX_PRODUCTS]
+    if len(markets) != len(INDEX_PRODUCTS) or any(
+            not row["is_continuous"] or row["trading_day"] != day for row in markets):
+        return None
+    lower = max(stocks_open, *(status.datetime.fromisoformat(row["current_session"]["start"]) for row in markets))
+    upper = min(stocks_close, *(status.datetime.fromisoformat(row["current_session"]["end"]) for row in markets))
+    if not lower + timedelta(seconds=30) <= start <= finish < upper - timedelta(seconds=30):
+        return None
+    return int(lower.timestamp() * 1_000_000), int(upper.timestamp() * 1_000_000)
+
+
+def project_inventory(project):
+    return docker("ps", "--no-trunc", "-q", "--filter", f"label=com.docker.compose.project={project}").split()
+
+
+@contextmanager
+def watch_project(project, start_us):
+    actions = ("create", "start", "restart", "die", "destroy", "stop", "oom", "pause", "unpause", "kill")
+    filters = [argument for action in actions for argument in ("--filter", f"event={action}")]
+    with tempfile.TemporaryFile(mode="w+t") as output, tempfile.TemporaryFile() as errors:
+        with subprocess.Popen(("docker", "events", "--since", docker_time(start_us),
+                               "--filter", f"label=com.docker.compose.project={project}",
+                               "--filter", "type=container", *filters, "--format", "{{json .}}"),
+                              stdout=output, stderr=errors, text=True) as watcher:
+            events = []
+            try:
+                yield events
+            finally:
+                if watcher.poll() is None:
+                    watcher.terminate()
+                else:
+                    events.append({"action": "docker_event_watch_unavailable"})
+                try:
+                    watcher.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    watcher.kill()
+                    watcher.wait()
+                    events.append({"action": "docker_event_watch_timeout"})
+                output.seek(0)
+                for line in output:
+                    item = json.loads(line)
+                    events.append({"action": item["Action"], "id": item["Actor"]["ID"], "time_ns": item["timeNano"]})
+
+
+def docker_time(stamp):
+    return status.datetime.fromtimestamp(stamp / 1_000_000, status.SHANGHAI).isoformat(timespec="microseconds")
+
+
+def resources(directory, day, cid, previous):
+    stamp = time.time_ns() // 1000
+    row = json.loads(docker("stats", "--no-stream", "--format", "{{json .}}", cid))
+    memory = row["MemUsage"].split(" / ")[0].strip()
+    mem = re.fullmatch(r"([0-9.]+)\s*(B|KiB|MiB|GiB|TiB)", memory)
+    files = [directory / sub / (name + suffix)
+             for sub, name in (("data", day + ".sqlite"), ("data", "collector-runtime.sqlite"),
+                               ("stock-data", day + ".sqlite"))
+             for suffix in ("", "-wal", "-shm", "-journal")]
+    logs = None
+    if previous is not None:
+        data = subprocess.check_output(("docker", "logs", "--since", docker_time(previous),
+                                        "--until", docker_time(stamp), cid),
+                                       stderr=subprocess.STDOUT, timeout=20)
+        logs = len(data)
+    return {"time_us": stamp, "cpu_percent": float(row["CPUPerc"].rstrip("%")),
+            "memory_bytes": round(float(mem[1]) * 1024 ** ("B", "KiB", "MiB", "GiB", "TiB").index(mem[2]))
+            if mem else None, "sqlite_bytes": sum(status.size(path) for path in files), "log_bytes": logs}
+
+
+def resource_summary(rows):
+    def aggregate(values):
+        if not values or any(value is None for value in values):
+            return None
+        ordered = sorted(values)
+        return {"median": statistics.median(ordered), "p95": ordered[ceil(.95 * len(ordered)) - 1],
+                "max": max(ordered), "samples": len(ordered)}
+
+    sizes = [row["sqlite_bytes"] for row in rows]
+    logs = [row["log_bytes"] for row in rows[1:]]
+    return {"cpu_percent": aggregate([row["cpu_percent"] for row in rows]),
+            "memory_bytes": aggregate([row["memory_bytes"] for row in rows]),
+            "sqlite_growth_bytes": aggregate([b - a for a, b in zip(sizes, sizes[1:])]),
+            "sqlite_net_growth_bytes": sizes[-1] - sizes[0],
+            "log_output_growth_bytes": aggregate(logs), "log_output_total_bytes": sum(logs),
+            "log_measurement": "Docker stdout/stderr output bytes returned by interval, independent of disk rotation"}
 
 
 def main():
@@ -88,27 +430,41 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("day")
     parser.add_argument("container")
+    parser.add_argument("--seconds", type=int, choices=(600, 900), default=900)
     options = parser.parse_args()
     status.parse_day(options.day)
-    since = time.time_ns() // 1000
-    started = time.monotonic()
-    samples = []
-    for seconds in (0, 300, 600):
-        time.sleep(max(0, started + seconds - time.monotonic()))
-        data = sample(options.directory, options.day, options.container, since)
-        samples.append(data)
-        print(json.dumps({"sample": data}, ensure_ascii=False), flush=True)
-    first, last = samples[0], samples[-1]
-    stable = all(row["container"] == first["container"] and
-                 row["ctp"]["run_id"] == first["ctp"]["run_id"] for row in samples)
-    increments = {}
-    if stable:
-        for key in ("ticks_received", "bars_written", "partial_bars", "late_callbacks"):
-            baseline, final = first["ctp"].get(key), last["ctp"].get(key)
-            increments[key] = final - baseline if baseline is not None and final is not None else None
-    print(json.dumps({"stable_ctp_identity": stable, "ctp_increment": increments,
-                      "stock_csv": reconcile_stock(options.directory, options.day)}, ensure_ascii=False))
+    now = status.datetime.now(status.SHANGHAI)
+    window = session_window(options.day, now, now + timedelta(seconds=options.seconds + 20))
+    if window is None:
+        print(json.dumps({"status": "PENDING_TRADING_WINDOW", "day": options.day}))
+        return 2
+    cid, *_, project, service = docker("inspect", "--format", IDENTITY_FORMAT, options.container).split()
+    if service != "monitor" or project_inventory(project) != [cid]:
+        parser.error("expected one running monitor container in the deployment project")
+    samples, metrics = [], []
+    with watch_project(project, time.time_ns() // 1000) as events:
+        start = time.monotonic()
+        offsets = sorted(set(range(0, options.seconds + 1, 30)) | {options.seconds // 2})
+        for offset in offsets:
+            time.sleep(max(0, start + offset - time.monotonic()))
+            if offset in (0, options.seconds // 2, options.seconds):
+                row = sample(options.directory, options.day, cid)
+                row["project_containers"] = project_inventory(project)
+                samples.append(row)
+                print(json.dumps({"sample": row}, ensure_ascii=False), flush=True)
+                if offset == 0:
+                    start = time.monotonic()
+            if offset % 30 == 0:
+                metric = resources(options.directory, options.day, cid, metrics[-1]["time_us"] if metrics else None)
+                metrics.append(metric)
+                print(json.dumps({"resources": metric}), flush=True)
+    if any(row["project_containers"] != [cid] for row in samples):
+        events.append({"action": "project_inventory_mismatch"})
+    result = summarize(options.directory, options.day, samples, window, events)
+    result.update(resource_summary=resource_summary(metrics))
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result["dual_source_continuity_verified"] else 3
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

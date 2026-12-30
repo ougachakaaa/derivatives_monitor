@@ -30,7 +30,7 @@ temp_config=''
 trap 'if [[ -n "$temp_config" ]]; then rm -f -- "$temp_config"; fi' EXIT
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'Usage: %s {build SHA|preflight SHA|up SHA|stock-up SHA|stock-restart|logs|status|stop|refresh-universe|verify YYYYMMDD|stock-export YYYYMMDD|evidence YYYYMMDD [SINCE_US]|sample YYYYMMDD|cutover SHA FOLDER [PRIOR_RECORD]|rollback RECORD}\n' "$0"; }
+usage() { printf 'Usage: %s {build SHA|preflight SHA|up SHA|stock-up SHA|stock-restart|logs|status|stop|refresh-universe|verify YYYYMMDD|stock-export YYYYMMDD|evidence YYYYMMDD [SINCE_US]|sample YYYYMMDD [600|900]|cutover SHA FOLDER [PRIOR_RECORD]|rollback RECORD}\n' "$0"; }
 [[ "$project_name" == derivatives-monitor || "$project_name" =~ ^dm-[a-z0-9_-]+$ ]] || die '无效项目名。'
 compose_files=(--file "$COMPOSE_FILE")
 if [[ -n "${DM_COMPOSE_OVERRIDE:-}" ]]; then
@@ -221,7 +221,8 @@ case "$command_name" in
     cutover) [[ ( $# -eq 2 || $# -eq 3 ) && "$1" =~ ^[0-9a-f]{40}$ ]] || { usage >&2; exit 2; } ;;
     rollback) [[ $# -eq 1 ]] || { usage >&2; exit 2; } ;;
     logs|status|stop|stock-restart|refresh-universe) [[ $# -eq 0 ]] || { usage >&2; exit 2; } ;;
-    stock-export|verify|sample) [[ $# -eq 1 && "$1" =~ ^[0-9]{8}$ ]] || { usage >&2; exit 2; } ;;
+    stock-export|verify) [[ $# -eq 1 && "$1" =~ ^[0-9]{8}$ ]] || { usage >&2; exit 2; } ;;
+    sample) [[ ( $# -eq 1 || $# -eq 2 ) && "$1" =~ ^[0-9]{8}$ && "${2:-900}" =~ ^(600|900)$ ]] || { usage >&2; exit 2; } ;;
     evidence) [[ ( $# -eq 1 || $# -eq 2 ) && "$1" =~ ^[0-9]{8}$ && "${2:-0}" =~ ^[0-9]{1,16}$ ]] ||
         { usage >&2; exit 2; } ;;
     --help|-h|help) usage; exit 0 ;;
@@ -269,7 +270,7 @@ case "$command_name" in
     status) status ;;
     sample)
         [[ -n "$monitor_id" ]] || die '单容器尚未部署。'
-        (cd "$REPO_ROOT" && python3 -m scripts.sample_live "$COLLECTOR_DIR" "$1" "$monitor_id")
+        (cd "$REPO_ROOT" && python3 -m scripts.sample_live "$COLLECTOR_DIR" "$1" "$monitor_id" --seconds "${2:-900}")
         ;;
     stop) compose stop --timeout 60 monitor ;;
 esac

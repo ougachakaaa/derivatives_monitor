@@ -14,7 +14,8 @@ import sys
 import time
 
 from data_provider.market_calendar import INDEX_PRODUCTS, ZONE, sessions
-from scripts.collection_status import ctp_runtime
+from data_provider.storage import Store
+from scripts.collection_status import ctp_coverage, ctp_runtime, ctp_subscription
 from scripts.sample_live import watermarks
 from stock_collector.calendar import session_state
 
@@ -80,28 +81,38 @@ def check_locks(directory):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def ctp_session(directory):
-    runtime = ctp_runtime(directory / "data")
-    if not runtime:
-        return None
-    row = runtime[0]
-    age = time.time_ns() // 1000 - row["heartbeat_us"]
-    if 0 <= age <= 10_000_000 and row["connected"] and row["logged_in"]:
-        return {key: row[key] for key in ("run_id", "target_count", "subscribed_count",
-                                         "ticks_received", "bars_written")}
-    return None
+def ctp_session(directory, day=None):
+    store = Store(directory / "data")
+    for _ in range(4):
+        runtime = ctp_runtime(store.directory)
+        listing = ctp_coverage(store) if runtime else None
+        state = ctp_subscription(runtime, listing, day)
+        if state not in ("runtime_unknown", "universe_unknown"):
+            break
+        time.sleep(.12)
+    row = runtime[0] if runtime else {}
+    return dict({key: row.get(key) for key in (
+        "run_id", "target_count", "subscribed_count", "subscription_failed",
+        "ticks_received", "bars_written", "heartbeat_us")}, subscription_state=state,
+        universe_generation=listing["generation"] if listing else None)
 
 
-def confirm_ctp_session(directory, old):
-    if old is None:
-        return None
-    deadline = time.monotonic() + 90
+def confirm_ctp_session(directory, old, day=None, timeout=90, *, started_after_us=0):
+    if not old or not old.get("run_id") or old.get("subscription_state") != "complete":
+        raise ValueError("CUTOVER_PENDING: legacy CTP session evidence is missing or incomplete")
+    deadline = time.monotonic() + timeout
+    last_state = "runtime_unknown"
     while time.monotonic() < deadline:
-        session = ctp_session(directory)
-        if session and session["run_id"] != old["run_id"] and session["subscribed_count"] > 0:
+        session = ctp_session(directory, day)
+        last_state = session["subscription_state"]
+        if session["run_id"] == old["run_id"]:
+            last_state = "old_run"
+        elif last_state == "complete" and session["run_id"] and session["heartbeat_us"] >= started_after_us:
             return session
+        elif last_state == "failed":
+            break
         time.sleep(1)
-    raise ValueError("new CTP Run did not log in and acknowledge subscriptions; restoring legacy stack")
+    raise ValueError(f"new CTP Run did not restore full subscriptions ({last_state}); restoring legacy stack")
 
 
 def closed_day_digest(path):
@@ -211,7 +222,9 @@ def cutover(sha, folder, project, directory, prior_record=None):
     time.sleep(45)
     if gate_clock().date() != now.date() or closing_state() != before:
         raise ValueError("CUTOVER_PENDING: closing watermarks are not stable")
-    old_ctp_session = ctp_session(directory)
+    old_ctp_session = ctp_session(directory, day)
+    if not old_ctp_session["run_id"] or old_ctp_session["subscription_state"] != "complete":
+        raise ValueError("CUTOVER_PENDING: legacy CTP session evidence is missing or incomplete")
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
     for file in ("compose.yaml", "scripts/deploy.sh"):
         (folder / Path(file).name).write_text(command("git", "show", f"{revision}:{file}") + "\n")
@@ -235,8 +248,9 @@ def cutover(sha, folder, project, directory, prior_record=None):
         (folder / "closed-day-verify.json").write_text(checked + "\n")
         closed_digest = closed_day_digest(daily_path)
         command("docker", "update", "--restart=no", *ids)
+        launch_us = time.time_ns() // 1000
         subprocess.run(("./scripts/deploy.sh", "up", sha), cwd=ROOT, check=True, timeout=100)
-        record["new_ctp_session"] = confirm_ctp_session(directory, old_ctp_session)
+        record["new_ctp_session"] = confirm_ctp_session(directory, old_ctp_session, day, started_after_us=launch_us)
         after = watermarks(directory, day)
         running = [item for item in project_objects(project) if item["State"]["Running"]]
         if after["ctp"] is None and closed_digest and closed_day_digest(daily_path) == closed_digest:
