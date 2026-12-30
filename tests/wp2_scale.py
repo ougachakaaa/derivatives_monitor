@@ -165,7 +165,7 @@ def run(size, sdk, work, args):
                COLLECTOR_GID=str(os.getgid()), QUERY_PORT=port(), DASHBOARD_PORT=port())
 
     def compose(*commands, stdin=None):
-        return command('docker', 'compose', '-p', project, '-f', str(args.compose_file),
+        return command('docker', 'compose', '--project-directory', str(ROOT), '-p', project, '-f', str(args.compose_file),
                        '-f', str(override), *commands, env=env, stdin=stdin)
 
     start = time.monotonic()
@@ -315,7 +315,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fake-md', type=Path, required=True)
     parser.add_argument('--size', action='append', type=int, choices=(100, 1200, 2000))
-    parser.add_argument('--compose-file', type=Path, default=ROOT / 'compose.yaml')
+    parser.add_argument('--compose-file', type=Path, default=ROOT / 'tests/compose-five.yaml')
     parser.add_argument('--collector-image')
     parser.add_argument('--query-image')
     parser.add_argument('--dashboard-image')

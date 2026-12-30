@@ -13,7 +13,7 @@ COLLECTOR_UID=$(id -u); COLLECTOR_GID=$(id -g)
 export COLLECTOR_UID COLLECTOR_GID
 mkdir -p "$COLLECTOR_DIR/data" "$COLLECTOR_DIR/flow" "$COLLECTOR_DIR/stock-config" "$COLLECTOR_DIR/stock-data"
 printf '%s\n' '{"enabled":true,"symbols":["600000.SH"],"interval_seconds":7}' > "$COLLECTOR_DIR/stock-config/config.json"
-compose() { docker compose -p "$project" -f "$repo_dir/compose.yaml" -f "$work/override.yaml" "$@"; }
+compose() { docker compose --project-directory "$repo_dir" -p "$project" -f "$repo_dir/tests/compose-five.yaml" -f "$work/override.yaml" "$@"; }
 cleanup() {
     local result=$?
     trap - EXIT
@@ -35,7 +35,7 @@ trap cleanup EXIT
 {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     printf 'export COLLECTOR_DIR=%q COLLECTOR_UID=%q COLLECTOR_GID=%q QUERY_PORT=0 DASHBOARD_PORT=0\n' "$COLLECTOR_DIR" "$COLLECTOR_UID" "$COLLECTOR_GID"
-    printf 'docker compose -p %q -f %q -f %q down --timeout 60\n' "$project" "$repo_dir/compose.yaml" "$work/override.yaml"
+    printf 'docker compose --project-directory %q -p %q -f %q -f %q down --timeout 60\n' "$repo_dir" "$project" "$repo_dir/tests/compose-five.yaml" "$work/override.yaml"
     printf 'docker image rm %q %q %q %q %q\n' "$project:collector" "$project:query" "$project:dashboard" "$project:stock" "$project:build"
 } > "$work/stop.sh"
 cat > "$COLLECTOR_DIR/config.ini" <<'INI'

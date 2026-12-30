@@ -18,7 +18,7 @@ from stock_collector.store import read_only, usable_quote
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 CTP_FIELDS = ("run_id", "process_state", "connected", "logged_in", "target_count", "subscribed_count",
               "subscription_failed", "last_tick_received_us", "last_market_commit_us",
-              "ticks_received", "connections", "disconnections", "late_callbacks",
+              "ticks_received", "bars_written", "partial_bars", "connections", "disconnections", "late_callbacks",
               "invalid_trading_day", "invalid_event_time", "event_time_regressions")
 
 
@@ -208,7 +208,8 @@ def stock_evidence(directory, day, since):
                         "first_source_ms": None, "last_source_ms": None, "last_receive_ms": None,
                         "last_commit_ms": None, "latest_quote": None, "latest_quality": None,
                         "units": None, "observations": Counter(), "quality_counts": Counter(),
-                        "new_rows": 0, "invalid_observations": 0})
+                        "new_rows": 0, "invalid_observations": 0, "first_valid_price": None,
+                        "last_valid_price": None, "valid_price_changes": 0})
                     report["reserved"] += 1
                     report["responses_ok"] += batch["outcome"] == "ok"
                     code = batch["http_status"]
@@ -226,6 +227,14 @@ def stock_evidence(directory, day, since):
                         report["last_commit_ms"] = batch["committed_ms"]
                         report["new_rows"] += row["disposition"] in ("new", "revision")
                         report["valid_observations"] += valid
+                        if valid:
+                            price = row["last_price"]
+                            previous = report["last_valid_price"]
+                            if previous is None:
+                                report["first_valid_price"] = price
+                            elif previous != price:
+                                report["valid_price_changes"] += 1
+                            report["last_valid_price"] = price
                         report["invalid_observations"] += not valid and row["disposition"] != "missing_symbol"
                         source_ms = row["source_ms"]
                         if source_ms is not None:

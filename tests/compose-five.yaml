@@ -1,0 +1,160 @@
+x-runtime-labels: &runtime-labels
+  org.opencontainers.image.revision: "${DM_IMAGE_TAG:-local}"
+  org.derivatives-monitor.collector-dir: "${COLLECTOR_DIR:?Run scripts/deploy.sh}"
+
+services:
+  collector:
+    labels: *runtime-labels
+    image: derivatives-monitor-collector:${DM_IMAGE_TAG:-local}
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: collector/Dockerfile
+      target: runtime
+    user: "${COLLECTOR_UID:?Run scripts/deploy.sh}:${COLLECTOR_GID:?Run scripts/deploy.sh}"
+    working_dir: /app
+    entrypoint: ["/usr/bin/python3", "/opt/collector/docker_watchdog.py"]
+    init: true
+    command: ["--config", "/app/config.ini", "--managed-universe"]
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "/usr/bin/python3", "/opt/collector/docker_watchdog.py", "--healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    volumes:
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/config.ini"
+        target: /app/config.ini
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/data"
+        target: /app/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/flow"
+        target: /app/flow
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  universe:
+    labels: *runtime-labels
+    image: derivatives-monitor-universe:${DM_IMAGE_TAG:-local}
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: collector/scripts/Dockerfile
+      target: runtime
+    user: "${COLLECTOR_UID:?Run scripts/deploy.sh}:${COLLECTOR_GID:?Run scripts/deploy.sh}"
+    restart: unless-stopped
+    read_only: true
+    volumes:
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/data"
+        target: /data
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  query:
+    labels: *runtime-labels
+    image: derivatives-monitor-query:${DM_IMAGE_TAG:-local}
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: query/Dockerfile
+      target: runtime
+    user: "${COLLECTOR_UID:?Run scripts/deploy.sh}:${COLLECTOR_GID:?Run scripts/deploy.sh}"
+    restart: unless-stopped
+    read_only: true
+    environment:
+      DATA_DIR: /data
+    ports:
+      - "127.0.0.1:${QUERY_PORT:-8000}:8000"
+    volumes:
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/data"
+        target: /data
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  dashboard:
+    labels: *runtime-labels
+    image: derivatives-monitor-dashboard:${DM_IMAGE_TAG:-local}
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+      target: runtime
+    user: "${COLLECTOR_UID:?Run scripts/deploy.sh}:${COLLECTOR_GID:?Run scripts/deploy.sh}"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8101}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  stock-collector:
+    labels: *runtime-labels
+    image: derivatives-monitor-stock-collector:${DM_IMAGE_TAG:-local}
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: stock_collector/Dockerfile
+      target: runtime
+    user: "${COLLECTOR_UID:?Run scripts/deploy.sh}:${COLLECTOR_GID:?Run scripts/deploy.sh}"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    stop_grace_period: 20s
+    volumes:
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/stock-config"
+        target: /stock-config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/stock-data"
+        target: /stock-data
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

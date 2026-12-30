@@ -1,0 +1,210 @@
+"""Guarded migration of the five-service project and recovery by exact container ID."""
+import argparse
+from contextlib import ExitStack
+from datetime import datetime, time as day_time
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from data_provider.market_calendar import INDEX_PRODUCTS, ZONE, sessions
+from scripts.sample_live import watermarks
+from stock_collector.calendar import session_state
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LEGACY = {"collector", "universe", "stock-collector", "query", "dashboard"}
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, cwd=ROOT, timeout=100).strip()
+
+
+def project_objects(project):
+    ids = command("docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}").split()
+    return json.loads(command("docker", "inspect", *ids)) if ids else []
+
+
+def role(container):
+    return container["Config"]["Labels"]["com.docker.compose.service"]
+
+
+def identity(container):
+    labels = container["Config"]["Labels"]
+    return {
+        "id": container["Id"], "image_id": container["Image"], "image": container["Config"]["Image"],
+        "revision": labels["org.opencontainers.image.revision"], "role": role(container),
+        "started": container["State"]["StartedAt"], "restart_count": container["RestartCount"],
+        "restart_policy": container["HostConfig"]["RestartPolicy"]["Name"],
+        "mounts": container["Mounts"], "ports": container["HostConfig"]["PortBindings"],
+    }
+
+
+def gate_clock():
+    now = datetime.now(ZONE)
+    if now.time() < day_time(15, 2):
+        raise ValueError("CUTOVER_PENDING: only the post-close maintenance window is authorized")
+    if shutil.which("powershell.exe"):
+        before = time.time()
+        reference = float(command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                                  "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()")) / 1000
+        after = time.time()
+        if abs(reference - (before + after) / 2) > 5:
+            raise ValueError("CUTOVER_PENDING: WSL/Windows time differs by more than five seconds")
+    elif command("timedatectl", "show", "-p", "NTPSynchronized", "--value") != "yes":
+        raise ValueError("CUTOVER_PENDING: host time synchronization unavailable")
+    rows = sessions(now, "CFFEX")["markets"]
+    relevant = [row for row in rows if row["product"] in INDEX_PRODUCTS]
+    if (len(relevant) != len(INDEX_PRODUCTS) or any(row["session_state"] != "CLOSED" for row in relevant)
+            or session_state(now) != "closed"):
+        raise ValueError("CUTOVER_PENDING: market calendar does not confirm that both sources are closed")
+    return now
+
+
+def check_locks(directory):
+    with ExitStack() as stack:
+        for path in (directory / "data/.collector.lock", directory / "stock-data/.writer.lock"):
+            try:
+                lock = stack.enter_context(path.open("rb"))
+            except FileNotFoundError:
+                if path.name == ".collector.lock":
+                    raise
+                continue
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def rollback(path, project, directory):
+    record = json.loads(path.read_text())
+    if record["project"] != project or Path(record["directory"]) != directory:
+        raise ValueError("rollback project or data directory mismatch")
+    containers = project_objects(project)
+    legacy = {row["id"]: row for row in record["legacy"]}
+    if not legacy.keys() <= {item["Id"] for item in containers}:
+        raise ValueError("rollback containers are missing")
+    new = []
+    for item in containers:
+        labels = item["Config"]["Labels"]
+        if labels.get("org.derivatives-monitor.collector-dir") != str(directory):
+            raise ValueError("rollback container belongs to another directory")
+        if item["Id"] in legacy:
+            if item["Image"] != legacy[item["Id"]]["image_id"]:
+                raise ValueError("rollback image ID mismatch")
+        elif role(item) == "monitor" and labels.get("org.opencontainers.image.revision") == record["target_sha"]:
+            new.append(item["Id"])
+        else:
+            raise ValueError("unexpected project container")
+    for cid in new:
+        command("docker", "stop", "--time", "60", cid)
+        command("docker", "update", "--restart=no", cid)
+    running = {item["Id"] for item in project_objects(project) if item["State"]["Running"]}
+    if any(cid in running for cid in new):
+        raise ValueError("new writer still running")
+    if not any(row["id"] in running and row["role"] in {"collector", "stock-collector"}
+               for row in legacy.values()):
+        check_locks(directory)
+    for cid, row in legacy.items():
+        command("docker", "update", "--restart=" + row["restart_policy"], cid)
+    for cid in new:
+        command("docker", "rm", cid)
+    stopped = sorted(legacy.keys() - running)
+    if stopped:
+        command("docker", "start", *stopped)
+    print(f"restored {len(legacy)} legacy containers using {path}")
+
+
+def cutover(sha, folder, project, directory):
+    if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise ValueError("expected a complete Git SHA")
+    now = gate_clock()
+    day = now.strftime("%Y%m%d")
+    containers = project_objects(project)
+    for item in containers:
+        labels = item["Config"]["Labels"]
+        if (labels.get("com.docker.compose.project.config_files") != str(ROOT / "compose.yaml")
+                or labels.get("org.derivatives-monitor.collector-dir") != str(directory)):
+            raise ValueError("existing project does not belong to this checkout and directory")
+    if len(containers) != 5 or {role(item) for item in containers} != LEGACY:
+        raise ValueError("expected precisely the five legacy containers")
+    legacy = [identity(item) for item in containers]
+    revisions = {row["revision"] for row in legacy}
+    if len(revisions) != 1:
+        raise ValueError("expected a common legacy revision")
+    revision = revisions.pop()
+    for container in containers:
+        if not container["State"]["Running"]:
+            raise ValueError("legacy baseline must be running")
+    target_revision = command("docker", "image", "inspect", "--format",
+                              '{{index .Config.Labels "org.opencontainers.image.revision"}}', f"derivatives-monitor:{sha}")
+    if target_revision != sha:
+        raise ValueError("target image revision mismatch")
+    command("./scripts/deploy.sh", "preflight", sha)
+    before = watermarks(directory, day)
+    if not before.get("ctp"):
+        raise ValueError("CUTOVER_PENDING: missing same-day CTP watermark")
+    cutoff = now.replace(hour=14, minute=57, second=0, microsecond=0).timestamp() * 1_000_000
+    if not before["ctp"][2] or before["ctp"][2] < cutoff:
+        raise ValueError("CUTOVER_PENDING: final Market Bar commit is not established")
+    time.sleep(45)
+    if gate_clock().date() != now.date() or watermarks(directory, day) != before:
+        raise ValueError("CUTOVER_PENDING: closing watermarks are not stable")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=False)
+    for file in ("compose.yaml", "scripts/deploy.sh"):
+        (folder / Path(file).name).write_text(command("git", "show", f"{revision}:{file}") + "\n")
+    path = folder / "rollback.json"
+    record = {"project": project, "directory": str(directory), "target_sha": sha, "legacy": legacy,
+              "maintenance_checked_at": now.isoformat(), "day": day, "before": before}
+    path.write_text(json.dumps(record, indent=2))
+    resource_ids = [row["id"] for row in legacy]
+    (folder / "legacy-stats.jsonl").write_text(command(
+        "docker", "stats", "--no-stream", "--format", "{{json .}}", *resource_ids) + "\n")
+    ids = [row["id"] for row in legacy]
+    try:
+        command("docker", "stop", "--time", "60", *ids)
+        if any(item["State"]["Running"] for item in project_objects(project)):
+            raise ValueError("legacy containers are still running")
+        check_locks(directory)
+        command("docker", "update", "--restart=no", *ids)
+        subprocess.run(("./scripts/deploy.sh", "up", sha), cwd=ROOT, check=True, timeout=100)
+        after = watermarks(directory, day)
+        running = [item for item in project_objects(project) if item["State"]["Running"]]
+        if len(running) != 1 or role(running[0]) != "monitor" or after != before:
+            raise ValueError("running project count or historical watermark mismatch")
+        record["after"], record["new"] = after, identity(running[0])
+        path.write_text(json.dumps(record, indent=2))
+    except BaseException:
+        rollback(path, project, directory)
+        raise
+    print(f"cutover verified; recovery record: {path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("cutover", "rollback"))
+    parser.add_argument("path_or_sha")
+    parser.add_argument("folder", type=Path, nargs="?")
+    args = parser.parse_args()
+    directory = Path(os.environ["COLLECTOR_DIR"]).resolve(strict=True)
+    project = os.environ.get("DM_PROJECT_NAME", "derivatives-monitor")
+    if project != "derivatives-monitor" or os.environ.get("DM_COMPOSE_OVERRIDE"):
+        parser.error("maintenance entrypoint requires the formal project")
+    try:
+        if args.action == "cutover" and args.folder:
+            cutover(args.path_or_sha, args.folder, project, directory)
+        elif args.action == "rollback" and not args.folder:
+            gate_clock()
+            rollback(Path(args.path_or_sha), project, directory)
+        else:
+            parser.error("cutover SHA FOLDER or rollback RECORD")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Maintenance stopped: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

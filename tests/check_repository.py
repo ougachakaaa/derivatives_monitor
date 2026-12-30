@@ -103,8 +103,12 @@ def module_dependency_errors(root=ROOT):
 def packaging_policy_errors(root=ROOT):
     """Validate policy ownership without reproducing Docker ignore matching semantics."""
     errors = []
-    if (root / '.dockerignore').exists():
-        errors.append('Root .dockerignore must not own formal image boundaries')
+    unified = root / '.dockerignore'
+    if (root / 'Dockerfile').exists():
+        if not unified.is_file() or unified.read_text().splitlines()[:1] != ['**']:
+            errors.append('Unified image needs a deny-by-default root .dockerignore')
+        elif any('experiments/' in rule for rule in unified.read_text().splitlines() if rule.startswith('!')):
+            errors.append('Unified Docker policy includes experiments')
     for service in ('collector', 'query', 'dashboard', 'collector/scripts', 'stock_collector'):
         policy = root / service / 'Dockerfile.dockerignore'
         if not policy.is_file():

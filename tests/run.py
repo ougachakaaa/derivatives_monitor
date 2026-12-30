@@ -55,23 +55,16 @@ def profiles(profile):
                    step('docker-context', [sys.executable, 'tests/check_docker_context.py'], requires=['docker'], timeout=150)]
         if profile == 'packaging':
             return checks
-        return checks + [step('docker-compose', ['docker', 'compose', 'version'], timeout=30),
-                         step('docker-read-path', ['bash', 'tests/read_path_docker_smoke.sh'], requires=['docker'], timeout=1800),
-                         step('docker-collector', ['bash', 'collector/tests/docker_smoke.sh'], requires=['docker'], timeout=1800)]
+        checks += [step('docker-compose', ['docker', 'compose', 'version'], timeout=30)]
     checks += build_steps()
-    if profile == 'docker-recovery':
+    if profile in ('docker', 'docker-recovery'):
         return checks + [
-            step('recovery-image', ['docker', 'build', '-f', 'collector/Dockerfile',
-                                    '-t', 'derivatives-monitor-collector:recovery-test', '.'],
+            step('unified-image', ['docker', 'build', '--target', 'runtime', '--build-arg',
+                                  'REVISION=0000000000000000000000000000000000000001',
+                                  '-t', 'derivatives-monitor:0000000000000000000000000000000000000001', '.'],
                  requires=['docker'], timeout=1800),
-            step('recovery-query', ['docker', 'build', '-f', 'query/Dockerfile',
-                                    '-t', 'derivatives-monitor-query:recovery-test', '.'],
-                 requires=['docker'], timeout=1800),
-            step('docker-recovery', [sys.executable, '-m', 'tests.wp3_docker_recovery',
-                                    '--image', 'derivatives-monitor-collector:recovery-test',
-                                    '--query-image', 'derivatives-monitor-query:recovery-test',
-                                    '--fake-md', BUILD / 'libfake_md.so'],
-                 requires=['docker', 'cc', BUILD / 'libfake_md.so'], timeout=1800)]
+            step('single-container', [sys.executable, '-m', 'tests.single_container'],
+                 requires=['docker', 'cc', BUILD / 'libfake_md.so'], timeout=900)]
     if profile == 'native-recovery':
         return checks + [step('ctest', ['ctest', '--test-dir', BUILD, '--output-on-failure']),
                          step('native-watchdog', [sys.executable, '-m', 'unittest',
@@ -95,7 +88,7 @@ def profiles(profile):
                    step('deploy', [sys.executable, 'collector/tests/deploy_test.py']),
                    step('stock-collector', [sys.executable, '-m', 'unittest', 'discover',
                                             '-s', 'stock_collector/tests', '-v']),
-                   step('verify', [sys.executable, 'collector/tests/verify_test.py'], requires=['sqlite3']),
+                   step('verify', [sys.executable, '-m', 'unittest', 'tests.test_verify_market', '-v']),
                    step('react', ['npm', 'test'], ROOT / 'dashboard', requires=['node', ROOT / 'dashboard/node_modules/.bin/vitest']),
                    step('frontend-build', ['npm', 'run', 'build'], ROOT / 'dashboard', requires=['node'])]
     else:

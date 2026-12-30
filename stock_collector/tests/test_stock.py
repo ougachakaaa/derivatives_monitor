@@ -170,6 +170,35 @@ class StockTest(unittest.TestCase):
         self.assertEqual(sum(row["disposition"] in ("new", "revision") for row in records), evidence["new_rows"])
         self.assertEqual(int(records[-1]["source_ms"]), evidence["last_source_ms"])
 
+    def test_source_time_quality_distinguishes_stale_from_invalid(self):
+        cases = ((NOW - 120_001, "stale", "stale"),
+                 (NOW + 61_001, "all_invalid", "future_source_time"),
+                 (None, "all_invalid", "source_time_missing_or_invalid"))
+        for index, (stamp, expected, quality) in enumerate(cases):
+            with self.subTest(expected=expected, quality=quality):
+                row = self.record()
+                row["timestamp"] = stamp
+                state, called = self.run_process([NOW + 60_000 * index], [row], symbols=SYMBOLS)
+                self.assertTrue(called)
+                self.assertEqual(state["quote_state"], expected)
+                self.assertFalse(state["source_available"])
+                self.assertFalse(state["source_fresh"])
+                self.assertEqual(state["run"]["http_succeeded"], 1)
+                self.assertEqual(state["run"]["valid_batches"], 0)
+                self.assertIn(quality, state["latest_batch"]["observations"][SYMBOLS[0]]["quality"])
+
+    def test_http_date_retry_after_survives_restart(self):
+        response = urllib.error.HTTPError(
+            ENDPOINT, 429, "TEST DOUBLE", {"Retry-After": "Wed, 30 Dec 2026 02:05:00 GMT"}, None)
+        state, _ = self.run_process([NOW], response)
+        self.assertEqual(state["retry_until_ms"], NOW + 300_000)
+        state, called = self.run_process([NOW + 299_999], [], symbols=SYMBOLS)
+        self.assertFalse(called)
+        self.assertEqual(state["status"], "rate_limited")
+        state, called = self.run_process([NOW + 300_000], [], symbols=SYMBOLS)
+        self.assertTrue(called)
+        self.assertEqual(state["quote_state"], "empty_data")
+
     def test_transport_http_success_is_independent_from_quote_quality(self):
         state, _ = self.run_process([NOW], b'{"data":{}}')
         self.assertEqual(state["http_succeeded"], 1)
@@ -191,7 +220,7 @@ class StockTest(unittest.TestCase):
         state, _ = self.run_process([NOW, next_day], [self.record(symbol=SAMPLES[0])])
         self.assertEqual(state["request_day"], "20261231")
         self.assertEqual((state["attempted"], state["run"]["attempted"]), (1, 1))
-        self.assertEqual(state["quote_state"], "all_invalid")
+        self.assertEqual(state["quote_state"], "stale")
         self.assertEqual(state["run"]["valid_batches"], 0)
         self.assertEqual(status_for(self.day)["snapshots_written"], 1)
 

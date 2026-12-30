@@ -17,7 +17,8 @@ from uuid import uuid4
 
 from .calendar import session_state, shanghai_time
 from .client import QuotesError, TickFlow
-from .store import DayStore, FUTURE_TOLERANCE_MS, export, stale_after_ms, status_for
+from .store import (DayStore, FUTURE_TOLERANCE_MS, UNUSABLE_QUALITY, export,
+                    stale_after_ms, status_for)
 
 SYMBOL = re.compile(r"(?:60[0135][0-9]{3}|68[89][0-9]{3})\.SH|(?:00[0-3][0-9]{3}|30[01][0-9]{3})\.SZ")
 day_pattern = re.compile(r"20[0-9]{6}")
@@ -145,16 +146,16 @@ def live_status(totals, batch, blocked, now_ms, interval_ms):
     valid = sum(row["valid"] for row in observations.values())
     fresh = sum(row["fresh"] for row in observations.values())
     missing = sum(row["disposition"] == "missing_symbol" for row in observations.values())
+    stale_quote = any(UNUSABLE_QUALITY.intersection(row["quality"]) == {"stale"}
+                      for row in observations.values())
     if blocked or batch["outcome"] != "ok":
         quote_state = "unavailable"
     elif batch["empty"]:
         quote_state = "empty_data"
     elif missing == len(observations):
         quote_state = "all_missing"
-    elif not valid:
-        quote_state = "all_invalid"
     elif not fresh:
-        quote_state = "stale"
+        quote_state = "stale" if valid or stale_quote else "all_invalid"
     else:
         quote_state = "complete" if fresh == len(observations) else "partial"
     return {

@@ -41,10 +41,11 @@ npm run build
 ./collector/scripts/native.sh up
 
 # Docker Compose
-./scripts/deploy.sh up
+./scripts/deploy.sh build "$(git rev-parse HEAD)"
+./scripts/deploy.sh up "$(git rev-parse HEAD)"
 ```
 
-浏览器默认打开 **http://localhost:8101**，FastAPI 文档位于 **http://localhost:8000/docs**。启动、停止、更新和恢复步骤见 [Operations](../docs/operations.md)；不要同时让两种部署方式写同一 Raw 目录。
+正式 Docker 看板为 **http://localhost:8102**，FastAPI 文档为 **http://localhost:8001/docs**。原生入口沿用 8101 与 8000。启动、停止、更新和恢复步骤见 [Operations](../docs/operations.md)；不要同时让两种部署方式写同一 Raw 目录。
 
 ## 浏览器与合成闭环测试
 

@@ -22,16 +22,24 @@ COMPOSE_FILE="$REPO_ROOT/compose.yaml"
 COLLECTOR_UID="$(id -u)"
 COLLECTOR_GID="$(id -g)"
 export REPO_ROOT COLLECTOR_DIR COMPOSE_FILE COLLECTOR_UID COLLECTOR_GID
-readonly -a services=(collector query dashboard universe stock-collector)
 export DM_IMAGE_TAG=local
 readonly config_path="$COLLECTOR_DIR/config.ini"
-readonly project_name='derivatives-monitor'
+readonly project_name="${DM_PROJECT_NAME:-derivatives-monitor}"
+export QUERY_PORT="${QUERY_PORT:-8001}" DASHBOARD_PORT="${DASHBOARD_PORT:-8102}"
 temp_config=''
 trap 'if [[ -n "$temp_config" ]]; then rm -f -- "$temp_config"; fi' EXIT
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-usage() { printf 'Usage: %s {build SHA|up [SHA]|stock-up SHA|stock-restart|logs|status|stop|refresh-universe|verify YYYYMMDD|stock-export YYYYMMDD|evidence YYYYMMDD [SINCE_US]}\n' "$0"; }
-compose() { docker compose --project-name "$project_name" --file "$COMPOSE_FILE" "$@"; }
+usage() { printf 'Usage: %s {build SHA|preflight SHA|up SHA|stock-up SHA|stock-restart|logs|status|stop|refresh-universe|verify YYYYMMDD|stock-export YYYYMMDD|evidence YYYYMMDD [SINCE_US]|sample YYYYMMDD|cutover SHA FOLDER|rollback RECORD}\n' "$0"; }
+[[ "$project_name" == derivatives-monitor || "$project_name" =~ ^dm-[a-z0-9_-]+$ ]] || die '无效项目名。'
+compose_files=(--file "$COMPOSE_FILE")
+if [[ -n "${DM_COMPOSE_OVERRIDE:-}" ]]; then
+    [[ "$project_name" != derivatives-monitor && -f "$DM_COMPOSE_OVERRIDE" ]] ||
+        die 'Compose override 只支持独立测试项目。'
+    compose_files+=(--file "$(realpath -- "$DM_COMPOSE_OVERRIDE")")
+fi
+compose() { docker compose --project-name "$project_name" "${compose_files[@]}" "$@"; }
+manage() { compose exec -T monitor /usr/bin/python3 /opt/deployment/container_runtime.py "$@"; }
 
 check_docker() {
     command -v docker >/dev/null 2>&1 || die 'Docker 未安装或不在 PATH 中。'
@@ -113,17 +121,29 @@ check_config() {
 }
 
 check_existing_checkout() {
-    local cid runtime_dir service project_files
-    # Docker Desktop can represent WSL mounts with an internal path. Use the Compose
-    # project config label to identify the checkout instead of comparing mount sources.
-    for service in "${services[@]}"; do
-        cid=$(compose ps --all --quiet "$service")
-        [[ -n "$cid" ]] || continue
-        project_files=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid")
-        [[ "$project_files" == "$COMPOSE_FILE" ]] || die '同名部署属于另一 checkout；请从原目录管理，未替换容器。'
-        runtime_dir=$(docker inspect --format '{{index .Config.Labels "org.derivatives-monitor.collector-dir"}}' "$cid")
-        [[ "${runtime_dir:-$default_collector_dir}" == "$COLLECTOR_DIR" ]] ||
-            die '同名部署已绑定其他运行目录；请从原运行目录管理。'
+    local ids cid current_dir files role running policy
+    ids=$(docker ps -aq --filter "label=com.docker.compose.project=$project_name")
+    for cid in $ids; do
+        read -r role running policy < <(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' "$cid")
+        files=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid")
+        current_dir=$(docker inspect --format '{{index .Config.Labels "org.derivatives-monitor.collector-dir"}}' "$cid")
+        [[ "$files" == "$COMPOSE_FILE" || ( -n "${DM_COMPOSE_OVERRIDE:-}" && "$files" == "$COMPOSE_FILE,$(realpath -- "$DM_COMPOSE_OVERRIDE")" ) ]] ||
+            die '同名部署属于另一 checkout；未操作容器。'
+        [[ "${current_dir:-$default_collector_dir}" == "$COLLECTOR_DIR" ]] ||
+            die '同名部署绑定其他运行目录；未操作容器。'
+        case "$role" in
+            monitor)
+                [[ -z "$monitor_id" ]] || die '检测到多个 monitor 容器。'
+                monitor_id="$cid"
+                ;;
+            collector|universe|stock-collector|query|dashboard)
+                if [[ "$running" == true || "$policy" != no ]]; then
+                    [[ "$command_name" == status || "$command_name" == build || "$command_name" == preflight ]] ||
+                        die '旧部署需通过维护窗口切换入口优雅停止并禁止自动启动。'
+                fi
+                ;;
+            *) die '同项目含无法识别的容器；未操作容器。' ;;
+        esac
     done
 }
 
@@ -144,29 +164,14 @@ check_runtime_paths() {
 }
 
 preflight() {
-    mkdir -p -- "$COLLECTOR_DIR/data" "$COLLECTOR_DIR/flow"
-    docker run --rm --network none --user "$COLLECTOR_UID:$COLLECTOR_GID" \
-        --mount "type=bind,src=$config_path,dst=/app/config.ini,readonly" \
-        --mount "type=bind,src=$COLLECTOR_DIR/data,dst=/app/data" \
-        --mount "type=bind,src=$COLLECTOR_DIR/flow,dst=/app/flow" \
-        --entrypoint /bin/sh "derivatives-monitor-collector:$DM_IMAGE_TAG" -ec '
-            /opt/collector/data_collector --config /app/config.ini --managed-universe --check-config
-            for directory in /app/data /app/flow; do
-                probe=$(mktemp "$directory/.deploy-write-XXXXXX") || exit 1
-                rm -f "$probe"
-            done
-            for file in /app/data/* /app/data/.collector.lock /app/flow/*; do
-                if [ -e "$file" ] && [ ! -w "$file" ]; then
-                    echo "Error: runtime path is not writable: $file" >&2; exit 1
-                fi
-            done
-        '
-    docker run --rm --network none --read-only --user "$COLLECTOR_UID:$COLLECTOR_GID" \
-        --mount "type=bind,src=$COLLECTOR_DIR/data,dst=/data,readonly" \
-        --entrypoint python "derivatives-monitor-query:$DM_IMAGE_TAG" -c \
-        'from data_provider.storage import Store; s=Store("/data"); s.check_directory(); s.days(); print("Query shared directory readable")'
-    docker run --rm --network none --read-only --tmpfs /tmp:mode=1777 \
-        --user "$COLLECTOR_UID:$COLLECTOR_GID" --entrypoint nginx "derivatives-monitor-dashboard:$DM_IMAGE_TAG" -t
+    local dir
+    for dir in data flow stock-data; do
+        [[ -d "$COLLECTOR_DIR/$dir" && -r "$COLLECTOR_DIR/$dir" &&
+           -w "$COLLECTOR_DIR/$dir" && -x "$COLLECTOR_DIR/$dir" ]] ||
+            die "运行目录无所需权限：$dir"
+    done
+    [[ "$(stat -c '%u' -- "$config_path")" == "$COLLECTOR_UID" ]] ||
+        die 'config.ini 的所有者须为运行身份。'
 }
 
 prepare_stock() {
@@ -181,111 +186,90 @@ prepare_stock() {
     [[ -w "$COLLECTOR_DIR/stock-data" ]] || die '股票数据目录不可写。'
 }
 
-build_release() {
-    local service
-    local -a missing=()
-    [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" == "$DM_IMAGE_TAG" ]] || die '镜像 SHA 必须等于当前 HEAD。'
-    [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || die '固定版本构建需要干净的工作树。'
-    for service in "${services[@]}"; do
-        if ! docker image inspect "derivatives-monitor-$service:$DM_IMAGE_TAG" >/dev/null 2>&1; then
-            missing+=("$service")
-        fi
-    done
-    if (( ${#missing[@]} )); then compose build "${missing[@]}"; fi
+require_image() {
+    local revision
+    revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'         "derivatives-monitor:$DM_IMAGE_TAG") || die '本地缺少固定镜像；请先运行 build。'
+    [[ "$revision" == "$DM_IMAGE_TAG" ]] || die '镜像 revision 与目标 SHA 不符。'
 }
 
-require_images() {
-    local service
-    for service in "$@"; do
-        docker image inspect "derivatives-monitor-$service:$DM_IMAGE_TAG" >/dev/null 2>&1 ||
-            die "本地缺少 $service:$DM_IMAGE_TAG，请先运行 build。"
-    done
+build_release() {
+    [[ "$(git -C "$REPO_ROOT" rev-parse HEAD)" == "$DM_IMAGE_TAG" ]] || die '镜像 SHA 必须等于当前 HEAD。'
+    [[ -z "$(git -C "$REPO_ROOT" status --porcelain)" ]] || die '固定版本构建需要干净的工作树。'
+    if ! docker image inspect "derivatives-monitor:$DM_IMAGE_TAG" >/dev/null 2>&1; then
+        compose build monitor
+    fi
+    require_image
+    docker image inspect --format 'image_id={{.Id}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}'         "derivatives-monitor:$DM_IMAGE_TAG"
 }
 
 status() {
-    local cid service
-    for service in "${services[@]}"; do
-        cid=$(compose ps --all --quiet "$service")
-        if [[ -z "$cid" ]]; then printf '%s: 尚未部署。\n' "$service"; continue; fi
-        printf '%s: ' "$service"
-        docker inspect --format 'status={{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}} restart_count={{.RestartCount}} last_exit_code={{.State.ExitCode}} image={{.Config.Image}} image_id={{.Image}}' "$cid"
-    done
+    if [[ -n "$monitor_id" ]]; then
+        docker inspect --format 'container={{.Id}} status={{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}} started={{.State.StartedAt}} restart_count={{.RestartCount}} image={{.Config.Image}} image_id={{.Image}}' "$monitor_id"
+        if [[ "$(docker inspect --format '{{.State.Running}}' "$monitor_id")" == true ]]; then
+            manage status
+        fi
+    else
+        printf '单容器尚未部署。\n'
+    fi
     (cd "$REPO_ROOT" && python3 -m scripts.collection_status "$COLLECTOR_DIR")
 }
 
 [[ $# -ge 1 ]] || { usage >&2; exit 2; }
 command_name=$1; shift
 case "$command_name" in
-    build|stock-up) [[ $# -eq 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || { usage >&2; exit 2; } ;;
-    up) [[ $# -eq 0 || ( $# -eq 1 && "$1" =~ ^[0-9a-f]{40}$ ) ]] || { usage >&2; exit 2; } ;;
+    build|up|preflight|stock-up) [[ $# -eq 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || { usage >&2; exit 2; } ;;
+    cutover) [[ $# -eq 2 && "$1" =~ ^[0-9a-f]{40}$ ]] || { usage >&2; exit 2; } ;;
+    rollback) [[ $# -eq 1 ]] || { usage >&2; exit 2; } ;;
     logs|status|stop|stock-restart|refresh-universe) [[ $# -eq 0 ]] || { usage >&2; exit 2; } ;;
-    stock-export) [[ $# -eq 1 && "$1" =~ ^[0-9]{8}$ ]] || { usage >&2; exit 2; } ;;
+    stock-export|verify|sample) [[ $# -eq 1 && "$1" =~ ^[0-9]{8}$ ]] || { usage >&2; exit 2; } ;;
     evidence) [[ ( $# -eq 1 || $# -eq 2 ) && "$1" =~ ^[0-9]{8}$ && "${2:-0}" =~ ^[0-9]{1,16}$ ]] ||
         { usage >&2; exit 2; } ;;
-    verify) [[ $# -eq 1 && "$1" =~ ^[0-9]{8}$ ]] || { usage >&2; exit 2; } ;;
     --help|-h|help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
 check_runtime_paths
 case "$command_name" in
+    stock-up) die '请用统一镜像的 up SHA 部署。仅更新股票配置或 Key 时使用 stock-restart。' ;;
     stock-export) (cd "$REPO_ROOT" && python3 -m stock_collector --data-dir "$COLLECTOR_DIR/stock-data" export "$1"); exit ;;
     evidence) (cd "$REPO_ROOT" && python3 -m scripts.collection_status "$COLLECTOR_DIR" "$1" "${2:-0}"); exit ;;
-    up|build|stock-up) if [[ $# -eq 1 ]]; then DM_IMAGE_TAG=$1; fi ;;
+    verify) (cd "$REPO_ROOT" && python3 -m scripts.verify_market "$COLLECTOR_DIR/data" "$1"); exit ;;
+    cutover|rollback)
+        exec 8<"$COLLECTOR_DIR"
+        flock -n 8 || die '维护窗口操作已在执行。'
+        (cd "$REPO_ROOT" && python3 -m scripts.cutover "$command_name" "$@"); exit ;;
+    build|up|preflight) DM_IMAGE_TAG=$1 ;;
 esac
 check_docker
 case "$command_name" in
-    build|up|stock-up|stock-restart|stop)
+    build|up|stock-restart|stop)
         command -v flock >/dev/null || die '需要 flock（util-linux）。'
         exec 9<"$COMPOSE_FILE"
         flock -n 9 || die '另一个部署操作正在运行。'
         ;;
 esac
+monitor_id=
 check_existing_checkout
 case "$command_name" in
     build) build_release ;;
+    preflight) require_image; check_config; preflight ;;
     up)
-        if [[ "$DM_IMAGE_TAG" == local ]]; then
-            for service in "${services[@]}"; do
-                cid=$(compose ps --all --quiet "$service")
-                [[ -z "$cid" ]] && continue
-                current_image=$(docker inspect --format '{{.Config.Image}}' "$cid")
-                [[ ! "$current_image" =~ :[0-9a-f]{40}$ ]] || die '当前为固定版本部署；更新需要显式提供 SHA。'
-            done
-        fi
+        require_image
         create_config
         check_config
         prepare_stock
-        if [[ "$DM_IMAGE_TAG" == local ]]; then compose build "${services[@]}"; else require_images "${services[@]}"; fi
+        mkdir -p -- "$COLLECTOR_DIR/data" "$COLLECTOR_DIR/flow"
         preflight
-        compose up --detach --no-build --pull never "${services[@]}"
-        printf '已启动采集、清单维护和查询服务，行情状态请单独核对。\n'
-        dashboard_address=$(compose port dashboard 8080)
-        query_address=$(compose port query 8000)
-        printf '看板：http://%s\nAPI：http://%s/docs\n' "$dashboard_address" "$query_address"
+        compose up --wait --wait-timeout 75 --no-build --pull never monitor
+        printf '看板：http://%s\nAPI：http://%s/docs\n' "$(compose port monitor 8080)" "$(compose port monitor 8000)"
+        monitor_id=$(compose ps -q monitor)
         status
         ;;
-    stock-up)
-        prepare_stock
-        require_images stock-collector
-        compose up --detach --no-deps --no-build --pull never stock-collector
-        ;;
-    stock-restart) compose restart stock-collector ;;
-    logs) compose logs --follow --tail 100 "${services[@]}" ;;
+    stock-restart|refresh-universe) manage "$command_name" ;;
+    logs) compose logs --follow --tail 100 monitor ;;
     status) status ;;
-    refresh-universe)
-        compose exec -T universe python collector/scripts/universe.py --data-dir /data
+    sample)
+        [[ -n "$monitor_id" ]] || die '单容器尚未部署。'
+        (cd "$REPO_ROOT" && python3 -m scripts.sample_live "$COLLECTOR_DIR" "$1" "$monitor_id")
         ;;
-    stop)
-        compose stop --timeout 60 "${services[@]}"
-        printf '所有项目服务已停止；配置、数据和 flow 保留。\n'
-        ;;
-    verify)
-        [[ -f "$COLLECTOR_DIR/data/$1.sqlite" ]] || die "运行目录中找不到日文件：data/$1.sqlite。"
-        cid=$(compose ps --all --quiet collector)
-        image_name="derivatives-monitor-collector:$DM_IMAGE_TAG"
-        if [[ -n "$cid" ]]; then image_name=$(docker inspect --format '{{.Image}}' "$cid"); fi
-        docker run --rm --network none --read-only --user "$COLLECTOR_UID:$COLLECTOR_GID" \
-            --mount "type=bind,src=$COLLECTOR_DIR/data,dst=/app/data,readonly" \
-            --entrypoint /bin/sh "$image_name" /opt/collector/verify.sh "$1"
-        ;;
+    stop) compose stop --timeout 60 monitor ;;
 esac

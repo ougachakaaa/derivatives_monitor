@@ -30,13 +30,13 @@ python3 tests/run.py docker-recovery
 | `native` | 重建 Collector，运行合成夜盘和真实 HTTP 独立停启测试；仅临时数据和随机端口 |
 | `native-recovery` | 重建 Collector、CTest、native watchdog/Universe 离线回归和 Runtime smoke；使用可用 user systemd、sqlite3 CLI、唯一临时 unit 和 TEST DOUBLE SDK，按正式参数验证 heartbeat stall / 强杀后的新 Process、新 Run 和 Market commit，并验证 session recovery 不重启、人工 stop 保持。只操作本次测试 unit，不安装或更改正式服务 |
 | `browser` | `native` 范围加 Playwright 浏览器闭环 |
-| `packaging` | 用各服务的 Dockerfile `context-audit` 导出实际上下文，按模块 policy 核对精确文件与字节 |
-| `docker` | 包含 `packaging`，再通过隔离 Compose 项目验证进程生命周期、Nginx 代理、只读挂载、v2 Market Bar 持久化及股票 HTTP TEST DOUBLE，覆盖两源独立停启和股票重建去重。HTTP 测试同时记录[当前 v2 读取边界](../docs/acceptance.md) |
-| `docker-recovery` | 以真实 Docker Engine、独立项目和 TEST DOUBLE MdApi 验证自动恢复、重复失败、人工停止、清单切换、墙钟及隔离存储故障。需要 Docker Compose 和 C/C++ 编译工具。 |
+| `packaging` | 用统一镜像和模块 Dockerfile 的 `context-audit` 导出实际上下文，按模块 policy 核对精确文件与字节 |
+| `docker` | 包含 `packaging`，再通过隔离 Compose 项目验证统一镜像生命周期、Nginx 代理、只读挂载、v2 Market Bar 持久化及股票 HTTP TEST DOUBLE，使用项目标签及 Docker events 核对创建与停止。HTTP 测试同时记录[当前 v2 读取边界](../docs/acceptance.md) |
+| `docker-recovery` | 以真实 Docker Engine、独立项目和 TEST DOUBLE MdApi 验证单容器的股票、Web 和 Collector 独立恢复、人工停止与重建。需要 Docker Compose 和 C/C++ 编译工具。 |
 
 每个 profile 独立；缺依赖、跳过或零项测试按 `NOT_RUN` 处理，不能由其他 profile 的通过替代。`browser` 已覆盖 native HTTP，无需为同一版本重复运行 `native`。报告写入 `artifacts/verification/<UTC>-<profile>-<id>/`。
 
-`docker-recovery` 在 `artifacts/wp3-recovery-*/evidence.json` 记录故障与恢复事件，保留隔离数据供校验。使用 `python3 -m tests.wp2_scale --fake-md collector/build/Release/libfake_md.so --steady-seconds 180 --watchdog` 复跑规模测试，正式镜像标签之外可用 `--compose-file` 和 `--collector-image` 对比基线。`--limits` 使用 2 vCPU、2 GiB 的四服务容器配额，`--profile-runtime` 收集额外的 Runtime 分段耗时。Collector 测量模式由隔离运行显式设置 `DM_RUNTIME_PROFILE=1`。
+`docker-recovery` 在 `artifacts/wp4rs-*/evidence.json` 记录故障与恢复事件，保留隔离数据供校验。使用 `python3 -m tests.wp2_scale --fake-md collector/build/Release/libfake_md.so --steady-seconds 180 --watchdog` 复跑规模测试，正式镜像标签之外可用 `--compose-file` 和 `--collector-image` 对比基线。`--limits` 使用 2 vCPU、2 GiB 的四服务容器配额，`--profile-runtime` 收集额外的 Runtime 分段耗时。Collector 测量模式由隔离运行显式设置 `DM_RUNTIME_PROFILE=1`。
 
 `native-recovery` 需要数分钟，真实 systemd 验证的 TEST DOUBLE 配置、unit、日志、Runtime/Market 数据和 `evidence.json` 保存在 `artifacts/native-recovery/<id>/`，路径记录在对应 step 日志。用 monotonic clock 核对恢复时间；结束、失败或中断均清理本次 unit，保留隔离数据证据。缺少 user manager 明确为 `NOT_RUN`；本 profile 不证明真实 CTP 或 Docker 自动恢复。
 

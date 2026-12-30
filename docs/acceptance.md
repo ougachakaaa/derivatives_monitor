@@ -4,7 +4,7 @@
 
 | 当前交付范围 | 工程与运行事实 | 待验或待实现 |
 |---|---|---|
-| WSL Docker 部署 | Compose 提供 Collector、Query、Dashboard、Universe 和独立股票采集服务；运行目录与端口可独立于原生服务。Windows 浏览器、真 Docker Engine、空闲及 TEST DOUBLE 证据按部署版本留在 [WP1](https://github.com/ougachakaaa/derivatives_monitor/issues/2) | 真实 CTP 行情和目标低配环境的容量 |
+| WSL Docker 部署 | Compose 通过一个正式容器提供 Collector、Query、Dashboard、Universe 和独立股票采集进程；运行目录与端口可独立于原生服务。Windows 浏览器、真 Docker Engine、空闲及 TEST DOUBLE 证据按部署版本留在 [WP1](https://github.com/ougachakaaa/derivatives_monitor/issues/2) | 真实 CTP 行情和目标低配环境的容量 |
 | CTP 股指全合约 | 正式范围按 [MVP](mvp.md)；[WP2](https://github.com/ougachakaaa/derivatives_monitor/issues/3) 记录官方清单、实际目标、实盘登录与订阅回执，分别给出自动刷新与 TEST DOUBLE 验证 | 盘中真实回调、15 秒 Bar 持续落盘和全链独立完整性依据 |
 | 股票采集与状态 | TickFlow 样本服务、独立日库、只读 CLI 与按日 CSV，范围见[股票采集契约](../stock_collector/CONTRACT.md) | 双源持续真实落盘以 [WP4](https://github.com/ougachakaaa/derivatives_monitor/issues/5) 当轮证据为准；监控工作台、批量归档和回读归入 M2 |
 | Raw v2 下游读取 | Collector 提交 v2 `market_bars`；Query 可发现日库，现行 `/api/summary` 和 `/api/snapshots` 仍通过 Data Provider 的 v1 schema 校验 | [WP5](https://github.com/ougachakaaa/derivatives_monitor/issues/6) 对齐 [HTTP 契约](contracts/read-path.md) 的 `/api/market-bars`，迁移汇总、Market Frame 和 Skew provenance，并验证 Dashboard 诊断读取 |
@@ -33,7 +33,7 @@
 | Runtime History | Collector 已实现严格四表 Runtime schema、逐次 Run 生命周期和 append-only 自然 15 秒 runtime_snapshots；receive/commit time 直接归窗，restart 不继承窗口或计数；Data Provider、Universe、healthcheck 与相关 smoke 均校验完整当前 schema，当前状态链路仍只消费当前两表 | 补充真实长期运行证据；不能把日 Market DB 的 runs 当完整启动历史，且尚不提供 Runtime History HTTP/API/UI |
 | History 发布协议 | Collector 已实现 Run 创建失败退出、pending Snapshot 与当前两表原子发布/回滚重试、终止事务、跨库独立提交，以及 restart、前后时钟跳变、缺失窗口和不兼容库拒绝；只读消费者及跨进程 TEST DOUBLE 已对齐唯一当前四表协议，不读取旧格式或建立兼容层 | 在固定环境验证 publication failure、异常终止和恢复；不建立迁移或兼容层 |
 | Native heartbeat 自动恢复 | 部署侧只读包装器检测本次 Run heartbeat，失效后 TERM/KILL，systemd 创建新 Process；参数及恢复上界由 [Deployment](contracts/deployment.md#native-heartbeat-recovery)冻结。真实 user systemd + TEST DOUBLE SDK 已覆盖主循环阻塞且 callback 活动、SIGSTOP、异常退出、新 PID / run_id / Market commit，以及 session recovery 不重启和人工 stop 保持 | 固定部署版本的真实 CTP heartbeat stall / 恢复采集仍需现场证据；工程测试不证明前置可用或真实首根行情时限 |
-| Docker heartbeat 自动恢复 | 按 [Deployment](contracts/deployment.md#docker-heartbeat-recovery)执行主循环失效检测、终止和 Docker 重启；版本级故障注入证据见 [WP3](https://github.com/ougachakaaa/derivatives_monitor/issues/4) | 真实 CTP 连续采集和固定目标服务器容量仍需现场证据 |
+| Docker heartbeat 自动恢复 | 按 [Deployment](contracts/deployment.md#docker-heartbeat-recovery)执行主循环失效检测、终止并独立恢复 Collector；版本级故障注入证据见 [WP3](https://github.com/ougachakaaa/derivatives_monitor/issues/4) | 真实 CTP 连续采集和固定目标服务器容量仍需现场证据 |
 | 部署环境 | 已有 data/flow 持久目录约束与 Docker 日志轮转配置 | 固定环境的时钟同步、运行身份可写、剩余空间、Market/Runtime DB 增长观察及原生日志容量/保留限制仍需证据 |
 | 真实连续运行 | 尚缺该阶段完整现场证据 | 按 [现场模板](live-acceptance-template.md#collector-第一阶段可靠性验收)完成连续运行、断网、强杀、heartbeat stall 和持久性安全验收，关联故障前后 Runtime/Market 事实，证明实际恢复采集 |
 

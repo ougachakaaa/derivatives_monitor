@@ -15,6 +15,7 @@ import unittest
 COLLECTOR = Path(__file__).resolve().parents[1]
 REPO = COLLECTOR.parent
 DEPLOY = REPO / 'scripts/deploy.sh'
+RELEASE = 'a' * 40
 MOCK = r'''
 import json, os, pathlib, sys
 a=sys.argv[1:]; log=pathlib.Path(os.environ['MOCK_LOG']); state=log.with_suffix('.state')
@@ -31,14 +32,19 @@ elif a[0]=='compose':
  elif op=='stop': state.write_text('exited')
  elif op=='logs': print('event=runtime_status ticks_received=10 bars_written=5')
  elif op=='port': print('127.0.0.1:8102')
+elif a[0]=='ps':
+ if state.exists(): print('test-container')
+elif a[:2]==['image','inspect']:
+ if os.environ.get('MOCK_IMAGE_FAIL'): sys.exit(1)
+ print(os.environ.get('MOCK_REVISION', 'a'*40))
 elif a[0]=='inspect':
- if 'project.config_files' in a[2]: print(os.environ.get('MOCK_CONFIG_FILES',os.environ['COMPOSE_FILE']))
- elif 'org.derivatives-monitor.collector-dir' in a[2]: print(os.environ.get('MOCK_RUNTIME_DIR',''))
+ if 'com.docker.compose.service' in a[2]:
+  print(os.environ.get('MOCK_SERVICE','monitor') + ' ' + str(state.read_text()=='running').lower()
+        + ' ' + os.environ.get('MOCK_POLICY','unless-stopped'))
+ elif a[2]=='{{.State.Running}}': print(str(state.read_text()=='running').lower())
+ elif 'project.config_files' in a[2]: print(os.environ.get('MOCK_CONFIG_FILES',os.environ['COMPOSE_FILE']))
+ elif 'org.derivatives-monitor.collector-dir' in a[2]: print(os.environ.get('MOCK_RUNTIME_DIR',os.environ['COLLECTOR_DIR']))
  else: print('status=running restart_count=0 last_exit_code=0')
-elif a[0]=='run':
- if os.environ.get('MOCK_PREFLIGHT_FAIL'): sys.exit(1)
- if os.environ.get('MOCK_QUERY_FAIL') and 'derivatives-monitor-query:local' in a: sys.exit(1)
- if os.environ.get('MOCK_DASHBOARD_FAIL') and 'derivatives-monitor-dashboard:local' in a: sys.exit(1)
 '''
 
 
@@ -49,7 +55,8 @@ class DeployTest(unittest.TestCase):
         self.collector = self.root / 'collector'
         (self.collector / 'scripts').mkdir(parents=True)
         (self.root / 'scripts').mkdir()
-        shutil.copy2(REPO / 'scripts/collection_status.py', self.root / 'scripts/collection_status.py')
+        for name in ('collection_status.py', 'verify_market.py'):
+            shutil.copy2(REPO / 'scripts' / name, self.root / 'scripts' / name)
         shutil.copytree(REPO / 'data_provider', self.root / 'data_provider',
                         ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copytree(REPO / 'stock_collector', self.root / 'stock_collector',
@@ -71,6 +78,8 @@ class DeployTest(unittest.TestCase):
         self.temp.cleanup()
 
     def run_script(self, *args, cwd=None, **env):
+        if args == ('up',):
+            args = (*args, RELEASE)
         return subprocess.run([str(self.script), *args], cwd=cwd or self.root, env=dict(self.env, **env),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
 
@@ -89,7 +98,7 @@ class DeployTest(unittest.TestCase):
 
     def test_root_compose_path(self):
         self.config()
-        result = self.run_script('status', cwd=self.collector)
+        result = self.run_script('up', cwd=self.collector)
         self.assertEqual(result.returncode, 0, result.stderr)
         compose_calls = [a for a in self.calls() if a[0] == 'compose' and '--file' in a]
         self.assertTrue(compose_calls)
@@ -109,7 +118,7 @@ class DeployTest(unittest.TestCase):
 
     def test_first_run_hidden_password_and_reuse(self):
         master, slave = pty.openpty()
-        process = subprocess.Popen([str(self.script), 'up'], cwd=self.root, env=self.env,
+        process = subprocess.Popen([str(self.script), 'up', RELEASE], cwd=self.root, env=self.env,
                                    stdin=slave, stdout=slave, stderr=slave)
         os.close(slave); transcript = b''
         secret = b'secret$(touch NEVER_EXECUTE)'
@@ -167,25 +176,29 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(marker.exists()); self.assertEqual(path.read_bytes(), before)
         calls = self.calls()
-        build = next(i for i, a in enumerate(calls) if a[0]=='compose' and len(a)>5 and a[5]=='build')
-        preflight = next(i for i, a in enumerate(calls) if a[0]=='run')
-        up = next(i for i, a in enumerate(calls) if a[0]=='compose' and len(a)>5 and a[5]=='up')
-        self.assertLess(build, preflight); self.assertLess(preflight, up)
-        self.assertEqual(calls[build][-5:], ['collector', 'query', 'dashboard', 'universe', 'stock-collector'])
-        self.assertEqual(calls[up][-5:], ['collector', 'query', 'dashboard', 'universe', 'stock-collector'])
-        checks = [a for a in calls[preflight:up] if a[0] == 'run']
-        self.assertEqual(len(checks), 3)
-        self.assertIn('derivatives-monitor-query:local', checks[1])
-        self.assertIn(f'type=bind,src={self.collector}/data,dst=/data,readonly', checks[1])
-        self.assertIn('derivatives-monitor-dashboard:local', checks[2])
-        self.assertIn(f'type=bind,src={path},dst=/app/config.ini,readonly', calls[preflight])
+        up = next(i for i, args in enumerate(calls) if args[0] == 'compose' and len(args) > 5 and args[5] == 'up')
+        image = next(i for i, args in enumerate(calls) if args[:2] == ['image', 'inspect'])
+        self.assertLess(image, up)
+        self.assertEqual(calls[up][-1], 'monitor')
+        self.assertFalse(any(args[0] == 'run' for args in calls))
 
-    def test_build_and_permission_failures_preserve_existing_service(self):
-        self.config(); self.log.with_suffix('.state').write_text('running')
-        for variable in ('MOCK_BUILD_FAIL', 'MOCK_PREFLIGHT_FAIL', 'MOCK_QUERY_FAIL', 'MOCK_DASHBOARD_FAIL'):
-            result = self.run_script('up', **{variable: '1'})
-            self.assertNotEqual(result.returncode, 0); self.assert_no_up()
+    def test_missing_or_wrong_revision_preserves_existing_service(self):
+        self.config()
+        self.log.with_suffix('.state').write_text('running')
+        for environment in ({'MOCK_IMAGE_FAIL': '1'}, {'MOCK_REVISION': 'incorrect'}):
+            self.assertNotEqual(self.run_script('up', **environment).returncode, 0)
+            self.assert_no_up()
             self.assertEqual(self.log.with_suffix('.state').read_text(), 'running')
+
+    def test_running_or_restart_enabled_legacy_blocks_up(self):
+        self.config()
+        state = self.log.with_suffix('.state')
+        for value, restart in (('running', 'no'), ('exited', 'unless-stopped')):
+            state.write_text(value)
+            result = self.run_script('up', MOCK_SERVICE='collector', MOCK_POLICY=restart)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('旧部署', result.stderr)
+            self.assert_no_up()
 
     def test_another_checkout_not_replaced(self):
         self.config(); self.log.with_suffix('.state').write_text('running')
@@ -221,15 +234,11 @@ class DeployTest(unittest.TestCase):
         self.assertIn('0600', self.run_script('up').stderr)
         self.assert_no_up()
 
-    def test_verify_missing_and_readonly_mount(self):
+    def test_verify_missing_does_not_invoke_docker(self):
         result = self.run_script('verify', '20260907')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.collector / 'data/20260907.sqlite').exists())
-        data = self.collector / 'data'; data.mkdir(); (data / '20260907.sqlite').touch()
-        self.assertEqual(self.run_script('verify', '20260907').returncode, 0)
-        call = self.calls()[-1]
-        self.assertIn('--read-only', call)
-        self.assertIn(f'type=bind,src={data},dst=/app/data,readonly', call)
+        self.assertEqual(self.calls(), [])
         self.assertEqual(self.run_script('verify', '../bad').returncode, 2)
 
     def test_logs_status_stop_do_not_build(self):
@@ -239,21 +248,16 @@ class DeployTest(unittest.TestCase):
         self.assertFalse(any('build' in a for a in self.calls()))
         self.assertEqual(self.log.with_suffix('.state').read_text(), 'exited')
 
-    def test_stock_update_and_restart_only_target_stock(self):
-        release = 'a' * 40
+    def test_stock_update_is_retired_and_restart_uses_exec(self):
         self.config()
         self.log.with_suffix('.state').write_text('running')
-        self.assertEqual(self.run_script('stock-up', release).returncode, 0)
+        self.assertNotEqual(self.run_script('stock-up', RELEASE).returncode, 0)
         self.assertEqual(self.run_script('stock-restart').returncode, 0)
         calls = self.calls()
-        self.assertEqual([a for a in calls if a[:2] == ['image', 'inspect']],
-                         [['image', 'inspect', f'derivatives-monitor-stock-collector:{release}']])
-        compose_actions = [a[5:] for a in calls if a[0] == 'compose' and len(a) > 5 and a[5] != 'ps']
-        self.assertEqual(compose_actions, [
-            ['up', '--detach', '--no-deps', '--no-build', '--pull', 'never', 'stock-collector'],
-            ['restart', 'stock-collector'],
+        self.assertEqual([args[5:] for args in calls if args[0] == 'compose' and len(args) > 5], [
+            ['exec', '-T', 'monitor', '/usr/bin/python3', '/opt/deployment/container_runtime.py', 'stock-restart'],
         ])
-        self.assertFalse(any(a[0] == 'run' for a in calls))
+        self.assertFalse(any(args[0] == 'run' for args in calls))
 
 
 if __name__ == '__main__':

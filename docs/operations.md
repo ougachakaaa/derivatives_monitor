@@ -4,7 +4,7 @@
 
 本文件只提供运行、维护、故障处理与恢复规程，不定义系统结构或业务行为。当前结构见 [Architecture](../ARCHITECTURE.md)，精确部署和读写边界见 [Contracts](README.md)。
 
-实际命令以 [Collector 手册](../collector/README.md)、[Query 手册](../query/README.md)和[Dashboard 手册](../dashboard/README.md)为准。默认看板 `http://127.0.0.1:8101`，API `http://127.0.0.1:8000/docs`。示例日期必须换成已有源 TradingDay；启动成功不代表收到行情。
+实际命令以 [Collector 手册](../collector/README.md)、[Query 手册](../query/README.md)和[Dashboard 手册](../dashboard/README.md)为准。正式看板 `http://127.0.0.1:8102`，API `http://127.0.0.1:8001/docs`。示例日期必须换成已有源 TradingDay；启动成功不代表收到行情。
 
 ## 选择运行方式与日常检查
 
@@ -12,7 +12,7 @@
 |---|---|---|
 | 前台开发 | Linux/WSL x86-64、Release 构建、query Python 3.12/.venv、Linux Node 22.12+、前端依赖、已有有效配置 | `./dev doctor`；`./dev up` 或 `./dev up <component>`；当前终端 Ctrl-C 结束 |
 | Native systemd | 同上并需要用户 systemd | `./collector/scripts/native.sh up`；`status` / `logs` / `update` / `stop` |
-| Docker Compose | Docker Engine + Compose v2、Git/Bash、有效配置或首次交互输入 | `./scripts/deploy.sh up`；`status` / `logs` / `stop` / `verify YYYYMMDD` |
+| Docker Compose | Docker Engine + Compose v2、Git/Bash、有效配置或首次交互输入 | `./scripts/deploy.sh up SHA`；`status` / `logs` / `stop` / `verify YYYYMMDD` |
 
 同一数据目录只能有一个 Collector。离线测试无需启动真实服务；文档整理无需执行 up/update/stop。宿主安装步骤见各模块 README，不依赖历史报告中 `/tmp` 下的工具路径。
 
@@ -38,43 +38,27 @@ native `up` 还会预检 sqlite3 CLI 和 healthcheck 使用的 shell/coreutils�
 
 ## Docker Compose 部署
 
-要求 Linux x86-64 Docker Engine、Compose v2、Git 和 Bash。正式部署先构建本地完整 Git SHA 标签镜像，再指定 SHA 预检并启动。单独构建不会替换运行容器。首次运行创建权限受限的 `collector/config.ini`，已有配置原样复用。默认页面端口为 8101、API 端口为 8000，可用 `DASHBOARD_PORT` 与 `QUERY_PORT` 调整。
-
-原生服务仍在运行或默认端口被占用时，在 WSL 与 Windows 分别确认备用端口后使用独立目录。例如：
+正式 Docker 部署使用 Linux x86-64 Engine、Compose v2、Git、Bash 和宿主 Python 3。固定版本在干净 checkout 单独构建，默认看板 8102、Query 8001。已有配置和数据目录原样复用。首次启动可交互配置，或预先准备常规 0600 INI。
 
 ```bash
-export COLLECTOR_DIR="$HOME/.local/state/derivatives-monitor/runtime"
+export COLLECTOR_DIR="$HOME/.local/state/derivatives-monitor/wp1"
 export DASHBOARD_PORT=8102 QUERY_PORT=8001
-install -d -m 700 -- "$COLLECTOR_DIR"
 deployment_sha=$(git rev-parse HEAD)
 ./scripts/deploy.sh build "$deployment_sha"
 ./scripts/deploy.sh up "$deployment_sha"
 ./scripts/deploy.sh status
 ./scripts/deploy.sh logs
-./scripts/deploy.sh stop
 ```
 
-首次可交互建配置，或在运行目录准备权限为 `0600` 的 `config.ini`。复用原生配置时，先将需要的已发布合约清单复制到独立目录，确认 `InstrumentsFile` 以容器内配置所在位置解析，且位于已挂载的数据目录。保留原生 Market DB、Runtime DB 和 flow。部署脚本会报告实际宿主地址。Windows 浏览器用该地址打开页面，并核对 Dashboard 的 `/healthz`、同源 `/api/health`、Query 的 `/healthz` 与 `/docs`。管理同一 Docker 部署时保持相同目录和端口设置。
+Windows 浏览器核对 Dashboard 根页面、`/healthz`、同源 `/api/health` 与 Query 的 `/docs`。日常 `stop` 正常停止一个容器，原有库、WAL 和 flow 保持原位。 `verify YYYYMMDD` 是宿主只读校验，繁忙交易时段使用轻量的 `status` 和按窗口采样的 `evidence`。Collector 失效后用 `watchdog_runtime_failed`、新 PID、Run、订阅和 `bar_commit` 对账，恢复参数见 [Docker heartbeat 自动恢复](contracts/deployment.md#docker-heartbeat-recovery)。
 
-更新前可将各服务当前镜像 ID 分别打上本地回滚标签，并留存当前 Compose 版本和配置。若更新后的服务有故障，先用部署入口停止本项目，再把保留的镜像标回 Compose 对应的 `derivatives-monitor-*:local` 标签。在配置与镜像兼容的前提下，使用与保留镜像对应版本的 Compose 文件和相同目录、端口与 UID/GID 执行 `docker compose -p derivatives-monitor -f compose.yaml up -d --no-build --pull never`，然后复核健康、数据完整性与浏览器访问。运行前须导出 `COLLECTOR_DIR`、`COLLECTOR_UID=$(id -u)` 和 `COLLECTOR_GID=$(id -g)`，并先通过部署入口的 `status` 核对归属。遇到不兼容的持久库，停在故障排查并保留库、WAL 和 SHM。
-
-`logs` 跟随项目各服务日志，`status` 查看项目各服务状态、重启次数和采集摘要，`stop` 正常停止并保留数据，`verify YYYYMMDD` 在隔离容器中只读检查指定交易日。不要同时运行 native Collector 和 Docker Collector 写同一数据目录。若需保留 Query/Dashboard 而只停止容器 Collector：
-
-```bash
-docker stop --time 60 "$(docker ps -q --filter label=com.docker.compose.project=derivatives-monitor --filter label=com.docker.compose.service=collector)"
-```
-
-恢复采集时向 `./scripts/deploy.sh up` 提供已验证的 SHA。对自动恢复，从 `watchdog_runtime_failed`、`watchdog_terminate` 和必要时的 `watchdog_force_kill` 核对旧进程退出，再以新 `watchdog_run_bound`、订阅和 `bar_commit` 核对恢复。 `runtime_publication_stale` 时用 `status_write_failed` 和独立的 Market commit 诊断。精确规则见 [Docker heartbeat 恢复](contracts/deployment.md#docker-heartbeat-recovery)。
-
-磁盘告警时只读核对剩余空间、日库/WAL、运行库、清单和日志大小。若 Market 写入失败反复重启，可先人工停止 Collector 并保留 Query 供只读诊断。保留已有日库、WAL 和 Runtime，修复存储后再恢复采集。需要逐合约成功日志时，按 [Collector 配置契约](../collector/CONTRACT.md#行情接入与配置接口)临时启用明细。Compose、镜像输入、挂载和停止宽限的精确约束见 [Deployment Contract](contracts/deployment.md)。
-
-日常分别检查主循环心跳、连接/登录、逐合约订阅、最后 callback 接收/Bar 提交、源 TradingDay 和清单/日历版本；查看 `bar_commit` 与两次只读 Bar 行数/最近 bucket 和 event time 确认推进。市场 CLOSED/BREAK、不活跃合约无推送、订阅失败与进程健康是不同状态，计数与证据口径见 [Raw Boundary](contracts/raw-boundary.md#collector-运行诊断协议)，不要在它们之间直接互推。
+旧五服务迁移使用 `./scripts/deploy.sh cutover "$deployment_sha" "$rollback_folder"`。该入口检查盘后日历、宿主时钟与近期尾盘提交，比较两次水位后保存旧容器、镜像、挂载、旧版 Compose 和部署脚本。停止旧 writer 并验证文件锁后才启动统一镜像。失败时先停止新 writer，再按记录中的容器 ID 恢复旧版。已完成切换后如需在维护窗口恢复，运行 `./scripts/deploy.sh rollback "$rollback_folder/rollback.json"`。旧容器保持停止且禁用自动启动以供该命令恢复。恢复记录含宿主路径，应保存在本机。
 
 ### 双源状态与股票更新
 
-从原部署 checkout 和运行目录执行 `./scripts/deploy.sh status`。Docker 容器状态与持久化采集事实分别显示。使用 `./scripts/deploy.sh evidence YYYYMMDD SINCE_US` 取得逐品种和逐标的脱敏计数，含数据库与 WAL 大小、接收和提交等时间。可省略 Unix 微秒起点来查看整日。连续交易时在开始、中途和结束各记录一次，确认真正递增的回调与提交。CTP 的延迟统计配对同一 Bar 的收盘事件与接收时间，覆盖已提交 Bar 的收盘观察。
+`./scripts/deploy.sh evidence YYYYMMDD SINCE_US` 给出指定交易日与提交窗口的证据。 `./scripts/deploy.sh sample YYYYMMDD` 在 0、5、10 分钟采样，输出容器、进程、水位、资源、两个数据源和股票 CSV 对账。需在有效交易窗口运行，分别核对同一新镜像的 CTP 回调、15 秒 Bar 和股票有效观测、持久快照增量。可将 JSON 行保留在本机用于证据摘要。
 
-股票更新使用 `./scripts/deploy.sh stock-up SHA`，本机修改配置或 Key 后执行 `./scripts/deploy.sh stock-restart`。按交易日 CSV、凭据配置及授权范围见[股票采集手册](../stock_collector/README.md)。
+股票 Key 或配置更新后运行 `./scripts/deploy.sh stock-restart`。CSV 导出及本机凭据位置见[股票采集手册](../stock_collector/README.md)。
 
 ### 清单刷新与行情对账
 

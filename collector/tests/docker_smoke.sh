@@ -24,7 +24,7 @@ mkdir -p "$COLLECTOR_DIR/data" "$COLLECTOR_DIR/flow" "$work/timeout-data" "$work
 day1=$(TZ=Asia/Shanghai date +%Y%m%d)
 day2=$(TZ=Asia/Shanghai date -d tomorrow +%Y%m%d)
 
-compose() { docker compose --project-name "$test_name" --file "$repo_dir/compose.yaml" --file "$work/override.yaml" "$@"; }
+compose() { docker compose --project-directory "$repo_dir" --project-name "$test_name" --file "$repo_dir/tests/compose-five.yaml" --file "$work/override.yaml" "$@"; }
 cleanup() {
     local result=$?
     trap - EXIT

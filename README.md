@@ -13,6 +13,10 @@
 
 `./dev doctor collector|query|dashboard` 可单独检查组件，`./dev up collector|query|dashboard` 可单独运行组件。联合参数见 `./dev up --help`，单组件参数见 `./dev up COMPONENT --help`。用 Ctrl-C 结束本次会话。该入口不安装、构建或接管 systemd/Docker，完整准备步骤、参数示例及三种运行方式的区别见 [Operations](docs/operations.md#前台开发会话)。
 
+## 正式 Docker 部署
+
+WSL 和 Linux 使用一个固定 SHA 镜像和一个 Compose 容器运行采集、查询和看板。构建、部署与迁移操作见 [Operations](docs/operations.md#docker-compose-部署)。
+
 - Agent 工作规则：[AGENTS.md](AGENTS.md)
 - 产品、设计与结构：[MVP](docs/mvp.md)、[Design](DESIGN.md)、[Architecture](ARCHITECTURE.md)
 - 精确行为：[当前契约入口](docs/README.md)

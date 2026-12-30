@@ -61,7 +61,7 @@ class Recovery:
         self.cid = None
 
     def compose(self, *args):
-        return run('docker', 'compose', '-p', self.project, '-f', str(ROOT / 'compose.yaml'),
+        return run('docker', 'compose', '--project-directory', str(ROOT), '-p', self.project, '-f', str(ROOT / 'tests/compose-five.yaml'),
                    '-f', str(self.override), *args, env=self.environment).stdout
 
     def log(self):
