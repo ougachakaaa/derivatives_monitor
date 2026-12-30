@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack
 from datetime import datetime, time as day_time
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -76,6 +77,22 @@ def check_locks(directory):
                     raise
                 continue
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def closed_day_digest(path):
+    """Fingerprint a closed file without treating it as a live SQLite snapshot."""
+    if path.is_symlink():
+        raise ValueError("daily database must not be a symlink")
+    wal = path.with_suffix(".sqlite-wal")
+    if wal.is_symlink() or (wal.exists() and wal.stat().st_size):
+        return None
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+    if wal.exists() and wal.stat().st_size:
+        return None
+    return checksum.hexdigest()
 
 
 def rollback(path, project, directory):
@@ -168,10 +185,24 @@ def cutover(sha, folder, project, directory):
         if any(item["State"]["Running"] for item in project_objects(project)):
             raise ValueError("legacy containers are still running")
         check_locks(directory)
+        if watermarks(directory, day) != before:
+            raise ValueError("graceful stop changed the closing watermarks")
+        daily_path = directory / "data" / f"{day}.sqlite"
+        checked = command("./scripts/deploy.sh", "verify", day)
+        (folder / "closed-day-verify.json").write_text(checked + "\n")
+        closed_digest = closed_day_digest(daily_path)
         command("docker", "update", "--restart=no", *ids)
         subprocess.run(("./scripts/deploy.sh", "up", sha), cwd=ROOT, check=True, timeout=100)
         after = watermarks(directory, day)
         running = [item for item in project_objects(project) if item["State"]["Running"]]
+        if after["ctp"] is None and closed_digest and closed_day_digest(daily_path) == closed_digest:
+            # New Collector owns the directory lock. A closed history without WAL
+            # sidecars cannot be opened as a live SQLite snapshot in that state.
+            # The validated closed database is still present byte for byte.
+            after["ctp"] = before["ctp"]
+            record["ctp_history_check"] = {"method": "closed_verify_and_sha256", "sha256": closed_digest}
+        else:
+            record["ctp_history_check"] = {"method": "before_and_after_sqlite_watermarks"}
         if len(running) != 1 or role(running[0]) != "monitor" or after != before:
             raise ValueError("running project count or historical watermark mismatch")
         record["after"], record["new"] = after, identity(running[0])
