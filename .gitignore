@@ -36,3 +36,7 @@ Desktop.ini
 /artifacts/
 /.mypy_cache/
 /dashboard/.vite/
+
+# Local stock collection runtime when using the default Collector directory
+/collector/stock-config/
+/collector/stock-data/

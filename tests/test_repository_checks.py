@@ -108,7 +108,7 @@ class RepositoryChecksTest(unittest.TestCase):
         self.assertTrue(all('forbidden module dependency' in error for error in errors))
 
     def test_packaging_policy_is_deny_first_and_owner_local(self):
-        for service in ('collector', 'query', 'dashboard'):
+        for service in ('collector', 'query', 'dashboard', 'stock_collector'):
             self.write(f'{service}/Dockerfile.dockerignore', f'**\n!{service}/\n!{service}/main.py\n')
         self.write('collector/scripts/Dockerfile.dockerignore', '**\n!collector/scripts/universe.py\n')
         self.assertEqual(packaging_policy_errors(self.root), [])

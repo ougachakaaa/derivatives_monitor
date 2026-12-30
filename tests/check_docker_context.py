@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICES = ('collector', 'query', 'dashboard', 'collector/scripts')
+SERVICES = ('collector', 'query', 'dashboard', 'collector/scripts', 'stock_collector')
 SENSITIVE_SUFFIXES = ('.key', '.pem', '.p12', '.pfx', '.db', '.log')
 RUNTIME_PARTS = {'data', 'flow', 'build', 'dist', 'node_modules', '__pycache__',
                  'tmp', 'artifacts'}

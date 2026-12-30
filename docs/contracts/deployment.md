@@ -2,14 +2,15 @@
 
 # 部署长期契约
 
-目标为本地 Linux x86-64 / WSL。Collector、Query、Dashboard 三个独立项目；仓库根 `compose.yaml` 定义上述组件与独立 Universe 服务的组合，原生 systemd 和 Docker Compose 是两种部署方式，不同时写同一个 Raw 目录。命令与排障见[Collector 手册](../../collector/README.md)和[运行与恢复](../operations.md)。
+目标为本地 Linux x86-64 / WSL。Collector、Query、Dashboard 为独立模块；仓库根 `compose.yaml` 组合上述组件、Universe 和股票采集服务，原生 systemd 和 Docker Compose 是两种部署方式，不同时写同一个 Raw 目录。命令与排障见[Collector 手册](../../collector/README.md)和[运行与恢复](../operations.md)。
 
 ## 数据与隔离
 
 - Docker 默认在仓库的 `collector/` 下使用 `config.ini`、`data/` 和 `flow/`。所有部署子命令接受同一个 `COLLECTOR_DIR`，它必须指向宿主已存在的绝对目录。独立运行目录的 data/flow 必须与原生目录隔离。配置和运行目录的生命周期独立于服务、镜像和构建，切换路径需显式准备配置和持久文件。
 - 开发期旧 Runtime DB 的显式重建是上述保留规则的有限例外：仅为采用 [当前 Runtime schema](raw-boundary.md#运行库与发布)，可在停止 Collector、关闭读连接后，由部署/开发动作删除不符合该 schema 的 `collector-runtime.sqlite`，再启动已实现当前协议的 Collector 创建新库；不要求保留该旧格式运行历史。此例外不适用于 Market 日库、配置、flow 或符合当前 schema 的历史库，不授权服务更新自动清理数据。Collector 本身不得迁移、自动修复或删除不兼容库。
 - Docker Collector 可写 `/app/data`；Query 同 UID/GID 只读挂载该目录到 `/data` 并设置只读 rootfs，不挂载 Docker socket、Collector flow 或 CTP 凭据；Dashboard 无数据/flow/配置/Docker socket 挂载，也无 CTP 凭据。
-- Docker 配置只读挂载，以 0600 保存本地 INI；Docker 部署入口不覆盖已有配置。三个正式镜像保持 repository root build context，各自通过同目录 `Dockerfile.dockerignore` 采用 deny-by-default 白名单。Query 镜像的 build 输入明确包含同一环境中的 `data_provider/`、`analytics/`、`query/` 三个源码包及 owner tests，runtime stage 只携带生产源码与 Calendar；配置、凭据、Raw、日志、flow、参考咨询原件和本机工具不进入上下文。新增仓库文件默认不进入既有镜像，成为构建依赖时须显式更新所属镜像的白名单。
+- Docker 配置只读挂载，以 0600 保存本地 INI；Docker 部署入口不覆盖已有配置。各正式镜像保持 repository root build context，各自通过同目录 `Dockerfile.dockerignore` 采用 deny-by-default 白名单。Query 镜像的 build 输入明确包含同一环境中的 `data_provider/`、`analytics/`、`query/` 三个源码包及 owner tests，runtime stage 只携带生产源码与 Calendar；配置、凭据、Raw、日志、flow、参考咨询原件和本机工具不进入上下文。新增仓库文件默认不进入既有镜像，成为构建依赖时须显式更新所属镜像的白名单。
+- 股票服务独立挂载 `$COLLECTOR_DIR/stock-config`（只读）及 `stock-data`（读写）；仅股票进程持有 Key，Query 与 Dashboard 均不挂载这两个目录。见[股票采集契约](../../stock_collector/CONTRACT.md)。
 - 正式 Collector 只链接仓库官方 SDK。TEST DOUBLE 动态库仅为隔离测试显式加载，不进入正式 runtime 镜像。
 - Query 只提供 JSON，Dashboard 独立服务页面并同源代理 `/api/`；Docker 使用 Nginx，原生 systemd 使用 Vite。默认宿主 `127.0.0.1:8101` 和 `127.0.0.1:8000`。容器 Nginx 内部 8080 与宿主 8101 不混用。
 
@@ -19,6 +20,7 @@ Skew 审核参考包可保存在数据目录的 `references/analytics/`，由独
 
 - Collector 无 Query/Dashboard 启动依赖。API 不调用管理器；日历不触发开收盘启停。
 - 仓库级 `scripts/deploy.sh up` 是唯一正式 Docker system deployment 入口，首次交互配置、后续复用。它协调各服务构建、预检、启动、状态、日志和停止，但 Collector 的配置与 runtime state 仍归 `collector/`。固定 `DataDirectory=data`、`FlowPath=flow`、`RunSeconds=0`；默认单次登录请求超时 120 秒（首次连接失败保持常驻）、状态日志 10 秒，Market Bar 固定为 15 秒且封口 grace 固定为 1 秒，不是部署配置。构建、测试和权限/配置预检在更新现有容器前完成；固定 Compose 项目按 checkout 与运行目录核对归属。旧容器无运行目录标签时，视为其原 checkout 的默认目录。
+- 固定部署使用完整 Git SHA 镜像标签。候选镜像在干净 checkout 构建，正式更新必须显式传入目标 SHA。变更前保存上一部署的镜像 ID、Compose、运行目录与端口；股票固定版本可独立更新或重启。
 - Docker 使用 `unless-stopped`，由容器 init 转发 SIGTERM 给 Collector 包装器，容器停止宽限 60 秒。参数见[下文](#docker-heartbeat-recovery)。`stop` 保留数据；故障可能反复重启，必须通过日志/退出码/重启计数判断，不把 running 当成功行情。
 - Docker 日志每份 10MB、保留三份。`logs` 的退出不停止采集；更新前按需要导出旧容器日志。
 - 原生管理器使用三个用户 systemd 服务及 universe 定时器，并按 [Universe Tool Contract](../../collector/scripts/CONTRACT.md#保留发布与失败)的发布结果决定是否正常重启活跃 Collector；手工 `up` 则启用并重启三个服务。08:45/09:00/09:15 与 20:40/21:00/21:15 为更新/重试点。此 Python 管理工具不进入 C++ 采集运行时。

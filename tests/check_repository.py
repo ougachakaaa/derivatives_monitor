@@ -6,14 +6,15 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = {'collector', 'data_provider', 'analytics', 'query', 'dashboard'}
+MODULES = {'collector', 'data_provider', 'analytics', 'query', 'dashboard', 'stock_collector'}
 EXCLUDED_DIRS = {'.git', '.venv', 'venv', 'node_modules', '__pycache__',
                  'build', 'dist', 'artifacts', 'data', 'flow', 'logs',
                  'third_party', 'experiments', '.cache'}
 EXPERIMENT_PATH = re.compile(r'(?<![A-Za-z0-9_-])experiments[/\\]')
 EXPERIMENT_IMPORT = re.compile(r'^\s*(?:from|import)\s+experiments(?:\.|\s|$)')
 LEGACY_VERIFICATION_PATH = re.compile(r'(?<![A-Za-z0-9_-])harness[/\\]')
-REPOSITORY_ENTRYPOINTS = ('compose.yaml', 'dev', 'scripts/deploy.sh', 'scripts/dev.py')
+REPOSITORY_ENTRYPOINTS = ('compose.yaml', 'dev', 'scripts/deploy.sh', 'scripts/dev.py',
+                          'scripts/collection_status.py')
 
 
 def source_files(root, folders):
@@ -104,7 +105,7 @@ def packaging_policy_errors(root=ROOT):
     errors = []
     if (root / '.dockerignore').exists():
         errors.append('Root .dockerignore must not own formal image boundaries')
-    for service in ('collector', 'query', 'dashboard', 'collector/scripts'):
+    for service in ('collector', 'query', 'dashboard', 'collector/scripts', 'stock_collector'):
         policy = root / service / 'Dockerfile.dockerignore'
         if not policy.is_file():
             errors.append(f'{service}: missing Dockerfile.dockerignore')

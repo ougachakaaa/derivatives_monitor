@@ -1,0 +1,5 @@
+{
+  "enabled": true,
+  "symbols": ["300302.SZ", "300676.SZ", "301150.SZ", "300100.SZ", "603618.SH"],
+  "interval_seconds": 60
+}

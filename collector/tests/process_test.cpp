@@ -58,6 +58,8 @@ int main(int argc, char** argv) {
     const auto health = temp.path / "data/collector-runtime.sqlite";
     const auto value = [&](const std::string& column) {
         TestDb db(health);
+        // A Runtime commit may briefly hold an exclusive SQLite lock.
+        CHECK(sqlite3_busy_timeout(db.db, 1000) == SQLITE_OK);
         return db.Scalar(std::string("SELECT ") + column + " FROM current_status");
     };
     {

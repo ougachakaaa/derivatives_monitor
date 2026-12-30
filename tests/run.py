@@ -93,6 +93,8 @@ def profiles(profile):
                    step('analytics', [PYTHON, '-m', 'unittest', 'discover', '-s', 'analytics/tests', '-t', '.', '-v']),
                    step('universe', [sys.executable, '-m', 'unittest', 'discover', '-s', 'collector/tests', '-p', 'test_*.py', '-v']),
                    step('deploy', [sys.executable, 'collector/tests/deploy_test.py']),
+                   step('stock-collector', [sys.executable, '-m', 'unittest', 'discover',
+                                            '-s', 'stock_collector/tests', '-v']),
                    step('verify', [sys.executable, 'collector/tests/verify_test.py'], requires=['sqlite3']),
                    step('react', ['npm', 'test'], ROOT / 'dashboard', requires=['node', ROOT / 'dashboard/node_modules/.bin/vitest']),
                    step('frontend-build', ['npm', 'run', 'build'], ROOT / 'dashboard', requires=['node'])]

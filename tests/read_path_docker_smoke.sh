@@ -11,7 +11,9 @@ project="dm-read-$(basename "$work" | tr '[:upper:].' '[:lower:]-')"
 export COLLECTOR_DIR="$work/collector" QUERY_PORT=0 DASHBOARD_PORT=0
 COLLECTOR_UID=$(id -u); COLLECTOR_GID=$(id -g)
 export COLLECTOR_UID COLLECTOR_GID
-mkdir -p "$COLLECTOR_DIR/data" "$COLLECTOR_DIR/flow"
+mkdir -p "$COLLECTOR_DIR/data" "$COLLECTOR_DIR/flow" "$COLLECTOR_DIR/stock-config" "$COLLECTOR_DIR/stock-data"
+printf '%s\n' '{"enabled":true,"symbols":["600000.SH"],"interval_seconds":7}' > "$COLLECTOR_DIR/stock-config/config.json"
+python3 -c 'import time; print(int(time.monotonic()*1000))' > "$COLLECTOR_DIR/stock-config/clock-anchor"
 compose() { docker compose -p "$project" -f "$repo_dir/compose.yaml" -f "$work/override.yaml" "$@"; }
 cleanup() {
     local result=$?
@@ -25,7 +27,7 @@ cleanup() {
     fi
     compose down --timeout 60 >/dev/null 2>&1 || true
     docker rm -f "$project-extract" >/dev/null 2>&1 || true
-    docker image rm "$project:collector" "$project:query" "$project:dashboard" "$project:build" >/dev/null 2>&1 || true
+    docker image rm "$project:collector" "$project:query" "$project:dashboard" "$project:stock" "$project:build" >/dev/null 2>&1 || true
     if [[ $result -eq 0 ]]; then rm -rf -- "$work"; else echo "Synthetic evidence retained at $work" >&2; fi
     exit "$result"
 }
@@ -35,7 +37,7 @@ trap cleanup EXIT
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     printf 'export COLLECTOR_DIR=%q COLLECTOR_UID=%q COLLECTOR_GID=%q QUERY_PORT=0 DASHBOARD_PORT=0\n' "$COLLECTOR_DIR" "$COLLECTOR_UID" "$COLLECTOR_GID"
     printf 'docker compose -p %q -f %q -f %q down --timeout 60\n' "$project" "$repo_dir/compose.yaml" "$work/override.yaml"
-    printf 'docker image rm %q %q %q %q\n' "$project:collector" "$project:query" "$project:dashboard" "$project:build"
+    printf 'docker image rm %q %q %q %q %q\n' "$project:collector" "$project:query" "$project:dashboard" "$project:stock" "$project:build"
 } > "$work/stop.sh"
 cat > "$COLLECTOR_DIR/config.ini" <<'INI'
 [config]
@@ -66,14 +68,22 @@ services:
     image: $project:query
   dashboard:
     image: $project:dashboard
+  stock-collector:
+    image: $project:stock
+    entrypoint: ["python", "/test/stock_docker_double.py"]
+    command: ["run"]
+    environment:
+      PYTHONPATH: /app
+    volumes:
+      - $repo_dir/tests/stock_docker_double.py:/test/stock_docker_double.py:ro
 YAML
-compose build collector query dashboard
+compose build collector query dashboard stock-collector
 docker build -f "$repo_dir/collector/Dockerfile" --target build -t "$project:build" "$repo_dir"
 docker create --name "$project-extract" "$project:build" /bin/true >/dev/null
 docker cp "$project-extract:/build/libfake_md.so" "$work/libfake_md.so"
 docker rm "$project-extract" >/dev/null
 chmod 644 "$work/libfake_md.so"
-compose up -d --no-build --pull never collector query dashboard
+compose up -d --no-build --pull never collector query dashboard stock-collector
 
 # Query through Nginx using a disposable HTTP client from the backend image.
 http() {
@@ -159,10 +169,62 @@ sleep 3
 [[ $(docker inspect -f '{{.State.Running}}' "$collector_id") == true ]]
 compose up -d --no-build --pull never query dashboard
 wait_rows "$((before + 2))"
+wait_stock() {
+    local field=$1 expected=$2
+    for ((attempt=0; attempt<35; attempt++)); do
+        if python3 - "$COLLECTOR_DIR/stock-data/status.json" "$field" "$expected" <<'PY2'
+import json, sys
+from pathlib import Path
+path, field, expected = sys.argv[1:]
+try:
+    value = json.loads(Path(path).read_text()).get(field)
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(str(value) != expected)
+PY2
+        then return 0; fi
+        sleep 1
+    done
+    echo "Stock status did not reach $field=$expected" >&2
+    return 1
+}
+wait_stock status unconfigured
+[[ ! -e "$COLLECTOR_DIR/stock-data/20261230.sqlite" ]]
+(umask 077; printf '%s\n' 'TEST-DOUBLE-WRONG' > "$COLLECTOR_DIR/stock-config/tickflow.key")
+before=$(rows)
+compose restart stock-collector
+wait_stock status invalid_credentials
+wait_rows "$((before + 2))"
+[[ $(compose ps -q collector) == "$collector_id" ]]
+printf '%s\n' 'TEST-DOUBLE' > "$COLLECTOR_DIR/stock-config/tickflow.key"
+compose restart stock-collector
+wait_stock snapshots_written 1
+wait_stock succeeded 1
 before=$(rows)
 compose stop --timeout 60 collector
 [[ $(docker inspect -f '{{.State.ExitCode}}' "$collector_id") == 0 ]]
 [[ $(http /api/health 200 collector status) == stopped ]]
+stock_id=$(compose ps -q stock-collector)
+compose up -d --no-build --pull never --force-recreate stock-collector
+[[ $(compose ps -q stock-collector) != "$stock_id" ]]
+stock_snapshot_counts() {
+    python3 - "$COLLECTOR_DIR/stock-data/20261230.sqlite" <<'PY2'
+import sqlite3, sys
+from pathlib import Path
+with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+    print(*db.execute("SELECT count(*), (SELECT count(*) FROM quotes) FROM observations "
+                      "WHERE disposition='duplicate'").fetchone())
+PY2
+}
+for ((attempt=0; attempt<35; attempt++)); do
+    if stock_snapshot_counts | grep -Eq '^[1-9][0-9]* 1$'; then break; fi
+    sleep 1
+done
+(( attempt < 35 ))
+[[ $(http /api/health 200 collector status) == stopped ]]
+compose stop stock-collector
+[[ $(docker inspect -f '{{.State.ExitCode}}' "$(compose ps -aq stock-collector)") == 0 ]]
+echo 'PASS: TEST DOUBLE HTTP stock snapshots, missing/invalid key, restart dedup, independent stock/CTP failures and stops.'
 for day in 20260904 20260907; do
     docker run --rm --network none --read-only --user "$COLLECTOR_UID:$COLLECTOR_GID" \
         --mount "type=bind,src=$COLLECTOR_DIR/data,dst=/app/data,readonly" \

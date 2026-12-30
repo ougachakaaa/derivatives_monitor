@@ -1,10 +1,11 @@
 x-runtime-labels: &runtime-labels
+  org.opencontainers.image.revision: "${DM_IMAGE_TAG:-local}"
   org.derivatives-monitor.collector-dir: "${COLLECTOR_DIR:?Run scripts/deploy.sh}"
 
 services:
   collector:
     labels: *runtime-labels
-    image: derivatives-monitor-collector:local
+    image: derivatives-monitor-collector:${DM_IMAGE_TAG:-local}
     platform: linux/amd64
     build:
       context: .
@@ -48,7 +49,7 @@ services:
         max-file: "3"
   universe:
     labels: *runtime-labels
-    image: derivatives-monitor-universe:local
+    image: derivatives-monitor-universe:${DM_IMAGE_TAG:-local}
     platform: linux/amd64
     build:
       context: .
@@ -70,7 +71,7 @@ services:
         max-file: "3"
   query:
     labels: *runtime-labels
-    image: derivatives-monitor-query:local
+    image: derivatives-monitor-query:${DM_IMAGE_TAG:-local}
     platform: linux/amd64
     build:
       context: .
@@ -103,7 +104,7 @@ services:
         max-file: "3"
   dashboard:
     labels: *runtime-labels
-    image: derivatives-monitor-dashboard:local
+    image: derivatives-monitor-dashboard:${DM_IMAGE_TAG:-local}
     platform: linux/amd64
     build:
       context: .
@@ -122,6 +123,36 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+  stock-collector:
+    labels: *runtime-labels
+    image: derivatives-monitor-stock-collector:${DM_IMAGE_TAG:-local}
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: stock_collector/Dockerfile
+      target: runtime
+    user: "${COLLECTOR_UID:?Run scripts/deploy.sh}:${COLLECTOR_GID:?Run scripts/deploy.sh}"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    stop_grace_period: 20s
+    volumes:
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/stock-config"
+        target: /stock-config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${COLLECTOR_DIR:?Run scripts/deploy.sh}/stock-data"
+        target: /stock-data
+        bind:
+          create_host_path: false
     logging:
       driver: json-file
       options:

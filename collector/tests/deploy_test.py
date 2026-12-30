@@ -49,6 +49,11 @@ class DeployTest(unittest.TestCase):
         self.collector = self.root / 'collector'
         (self.collector / 'scripts').mkdir(parents=True)
         (self.root / 'scripts').mkdir()
+        shutil.copy2(REPO / 'scripts/collection_status.py', self.root / 'scripts/collection_status.py')
+        shutil.copytree(REPO / 'data_provider', self.root / 'data_provider',
+                        ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(REPO / 'stock_collector', self.root / 'stock_collector',
+                        ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copy2(DEPLOY, self.root / 'scripts/deploy.sh')
         shutil.copy2(COLLECTOR / 'scripts/verify.sh', self.collector / 'scripts/verify.sh')
         for name in ('config.example.ini',):
@@ -166,8 +171,8 @@ class DeployTest(unittest.TestCase):
         preflight = next(i for i, a in enumerate(calls) if a[0]=='run')
         up = next(i for i, a in enumerate(calls) if a[0]=='compose' and len(a)>5 and a[5]=='up')
         self.assertLess(build, preflight); self.assertLess(preflight, up)
-        self.assertEqual(calls[build][-4:], ['collector', 'query', 'dashboard', 'universe'])
-        self.assertEqual(calls[up][-4:], ['collector', 'query', 'dashboard', 'universe'])
+        self.assertEqual(calls[build][-5:], ['collector', 'query', 'dashboard', 'universe', 'stock-collector'])
+        self.assertEqual(calls[up][-5:], ['collector', 'query', 'dashboard', 'universe', 'stock-collector'])
         checks = [a for a in calls[preflight:up] if a[0] == 'run']
         self.assertEqual(len(checks), 3)
         self.assertIn('derivatives-monitor-query:local', checks[1])

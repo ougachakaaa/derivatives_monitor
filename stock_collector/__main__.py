@@ -1,0 +1,229 @@
+"""Run TickFlow collection or read one stock trading day as CSV."""
+import argparse
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import stat
+import sys
+from threading import Event
+import time
+from uuid import uuid4
+
+from .calendar import session_state, shanghai_time
+from .client import QuotesError, TickFlow
+from .store import DayStore, export, status_for
+
+SYMBOL = re.compile(r"(?:60[0135][0-9]{3}|68[89][0-9]{3})\.SH|(?:00[0-3][0-9]{3}|30[01][0-9]{3})\.SZ")
+day_pattern = re.compile(r"20[0-9]{6}")
+
+
+def wall_ms():
+    return time.time_ns() // 1_000_000
+
+
+def config(path):
+    with path.open("rb") as stream:
+        settings = json.loads(stream.read(4097))
+    if not isinstance(settings, dict) or set(settings) != {"enabled", "symbols", "interval_seconds"}:
+        raise ValueError("invalid config keys")
+    enabled, symbols, interval = (settings[k] for k in ("enabled", "symbols", "interval_seconds"))
+    if type(enabled) is not bool or not isinstance(symbols, list) or not 1 <= len(symbols) <= 5:
+        raise ValueError("invalid enabled flag or symbol count")
+    if not all(isinstance(symbol, str) and SYMBOL.fullmatch(symbol) for symbol in symbols):
+        raise ValueError("invalid Shanghai or Shenzhen A-share code")
+    if len(set(symbols)) != len(symbols) or type(interval) is not int or not 7 <= interval <= 7200:
+        raise ValueError("duplicate symbol or invalid interval")
+    return enabled, symbols, interval * 1000
+
+
+def credential(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("key must be a regular 0600 file")
+        key = stream.read(4097).decode("ascii").strip()
+    if not key or len(key) > 4096 or not all("!" <= character <= "~" for character in key):
+        raise ValueError("invalid key file format")
+    return key
+
+
+def retry_deadline(header, now):
+    if not header:
+        return now + 60_000
+    if header.isascii() and header.isdecimal() and len(header) <= 9:
+        return now + max(1000, int(header) * 1000)
+    try:
+        parsed = parsedate_to_datetime(header)
+        if parsed.tzinfo is not None:
+            return max(now + 1000, int(parsed.timestamp() * 1000))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return now + 60_000
+
+
+def collect_one(store, client, run_id, symbols, now, interval, clock):
+    batch = store.reserve(run_id, symbols, now, interval)
+    if batch is None:
+        return None
+    try:
+        rows = client.quotes(symbols)
+    except QuotesError as error:
+        received = clock()
+        deadline = retry_deadline(error.retry_after, received) if error.status == 429 else None
+        store.finish(batch, received, clock, symbols, [], interval,
+                     error.args[0], error.status, deadline)
+        return error.args[0]
+    store.finish(batch, clock(), clock, symbols, rows, interval)
+    return "ok"
+
+
+def publish(directory, state):
+    pending = directory / ".status.tmp"
+    with pending.open("w", encoding="utf-8") as stream:
+        json.dump(state, stream, allow_nan=False)
+        stream.write("\n")
+    pending.replace(directory / "status.json")
+
+
+def latest_before(directory, day):
+    history = sorted(path for path in directory.glob("20*.sqlite")
+                     if day_pattern.fullmatch(path.stem) and path.stem < day)
+    fields = ("last_request_ms", "last_success_ms", "latest_source_ms", "last_write_ms", "last_error")
+    summary = {}
+    for path in reversed(history):
+        try:
+            previous = status_for(path)
+        except (OSError, sqlite3.Error):
+            summary.setdefault("last_error", "historical_stock_db_unavailable")
+            continue
+        for field in fields:
+            if previous.get(field) is not None:
+                summary.setdefault(field, previous[field])
+        if all(field in summary for field in fields[:-1]):
+            break
+    return summary
+
+
+def run(config_dir, data_dir, stop, clock=wall_ms):
+    os.umask(0o077)
+    with (data_dir / ".writer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_locked(config_dir, data_dir, stop, clock)
+
+
+def run_locked(config_dir, data_dir, stop, clock):
+    run_id = uuid4().hex
+    settings_error = None
+    enabled, symbols, interval = False, [], 60_000
+    try:
+        enabled, symbols, interval = config(config_dir / "config.json")
+    except (OSError, ValueError):
+        settings_error = "invalid_config"
+    key = None
+    try:
+        key = credential(config_dir / "tickflow.key")
+    except (OSError, ValueError):
+        settings_error = settings_error or "invalid_key_file"
+    client = TickFlow(key) if key and enabled and settings_error is None else None
+    auth_error = None
+    store = None
+    active_day = None
+    last = {}
+    metrics = {}
+    try:
+        while not stop.is_set():
+            now = clock()
+            market_time = shanghai_time(now)
+            day = market_time.strftime("%Y%m%d")
+            if day != active_day:
+                if store is not None:
+                    store.close()
+                    store = None
+                active_day = day
+                last = latest_before(data_dir, day)
+                current = data_dir / (day + ".sqlite")
+                metrics = status_for(current) if current.is_file() else {}
+            phase = session_state(market_time)
+            if client and not auth_error and phase == "continuous":
+                if store is None:
+                    store = DayStore(current)
+                    store.recover()
+                result = collect_one(store, client, run_id, symbols, now, interval, clock)
+                if result:
+                    print(f"tickflow outcome={result}", flush=True)
+                    metrics = status_for(current)
+                if result in ("invalid_credentials", "permission_denied"):
+                    auth_error = result
+            elif store is not None:
+                store.close()
+                store = None
+            now = clock()
+            limited = (metrics.get("retry_until_ms") or 0) > now
+            state = settings_error or (
+                "disabled" if not enabled else "unconfigured" if not key else
+                auth_error or ("rate_limited" if limited else phase)
+            )
+            observed = {item: metrics.get(item) if metrics.get(item) is not None else last.get(item)
+                        for item in ("last_request_ms", "last_success_ms", "latest_source_ms",
+                                     "last_write_ms", "last_error")}
+            last_request = metrics.get("last_request_ms")
+            last_success = metrics.get("last_success_ms")
+            last_source = metrics.get("latest_valid_source_ms")
+            publish(data_dir, {
+                "schema_version": 1, "run_id": run_id, "heartbeat_ms": now, "request_day": day,
+                "enabled": enabled, "credentials_configured": bool(key), "symbols": symbols,
+                "interval_seconds": interval // 1000, "status": state, "session_state": phase,
+                "source_available": None if last_request is None else (
+                    last_success is not None and last_success >= last_request
+                ),
+                "source_fresh": last_source is not None and
+                                -1000 <= now - last_source <= max(120_000, 2 * interval),
+                **metrics, **observed, "rate_limited": limited,
+                "last_error": settings_error or auth_error or observed["last_error"],
+                **{k: metrics.get(k, 0) for k in ("attempted", "succeeded", "failed", "uncertain",
+                                                "snapshots_written")},
+            })
+            stop.wait(2)
+    finally:
+        if store is not None:
+            store.close()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config-dir", type=Path, default=Path("/stock-config"))
+    parser.add_argument("--data-dir", type=Path, default=Path("/stock-data"))
+    parser.add_argument("action", choices=("run", "export"))
+    parser.add_argument("day", nargs="?")
+    args = parser.parse_args()
+    try:
+        if args.action == "export":
+            if not args.day or not day_pattern.fullmatch(args.day):
+                parser.error("export requires YYYYMMDD")
+            datetime.strptime(args.day, "%Y%m%d")
+            export(args.data_dir / (args.day + ".sqlite"), sys.stdout)
+        else:
+            if args.day:
+                parser.error("run accepts no trading day")
+            stop = Event()
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                signal.signal(signum, lambda *_: stop.set())
+            run(args.config_dir, args.data_dir, stop)
+    except (OSError, sqlite3.Error, ValueError):
+        print("stock collector: local storage, configuration or writer lock unavailable", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

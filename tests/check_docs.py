@@ -26,7 +26,7 @@ REQUIRED_PATHS = (
 EXCLUDED_DIRS = {'.git', '.venv', 'venv', 'node_modules', '__pycache__',
                  'build', 'dist', 'artifacts', 'data', 'flow', 'logs',
                  'third_party', 'experiments', '.cache'}
-MAINTAINED_FOLDERS = {'collector', 'data_provider', 'analytics', 'query', 'dashboard', 'docs', 'tests'}
+MAINTAINED_FOLDERS = {'collector', 'data_provider', 'analytics', 'query', 'dashboard', 'stock_collector', 'docs', 'tests'}
 TEXT_SUFFIXES = {'.md', '.py', '.js', '.jsx', '.cpp', '.hpp', '.h', '.sh', '.cmake', '.txt', '.yaml', '.yml'}
 TEXT_NAMES = {'Dockerfile', 'Dockerfile.dockerignore', 'compose.yaml', 'dev'}
 LEGACY_PATHS = (
