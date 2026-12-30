@@ -49,7 +49,9 @@ docker run --rm --network none --entrypoint /bin/sh "$runtime_image" -ec '
     test ! -e /app/config.ini
     test ! -e /src
     test -z "$(find /opt -iname "*fake*" -print)"
-    if command -v g++ || command -v python3; then exit 1; fi
+    if command -v g++; then exit 1; fi
+    test -r /opt/collector/docker_watchdog.py
+    /usr/bin/python3 -c "import socket, subprocess"
     ldd /opt/collector/data_collector > /tmp/ldd
     ! grep -q "not found" /tmp/ldd
 '

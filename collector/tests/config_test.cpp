@@ -16,6 +16,10 @@ int main(int argc, char** argv) {
         return collector::LoadConfig(path);
     };
     CHECK(load_config_line("").status_interval_seconds == 10);
+    CHECK(!load_config_line("").log_instrument_details);
+    CHECK(load_config_line("LogInstrumentDetails=1").log_instrument_details);
+    CHECK(!load_config_line("LogInstrumentDetails=0").log_instrument_details);
+    Throws([&] { load_config_line("LogInstrumentDetails=2"); });
     Throws([&] { load_config_line("SnapshotIntervalMs=15000"); });
     Throws([&] { load_config_line("UnknownSetting=1"); });
     const auto load_credentials = [&](const std::string& fields) {

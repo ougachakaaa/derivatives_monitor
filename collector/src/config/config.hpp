@@ -13,6 +13,7 @@ struct Config : ctp::Config {
     int status_interval_seconds = 10;
     int retry_interval_seconds = 5;
     int subscription_batch_size = 100;
+    bool log_instrument_details = false;
 };
 
 inline std::vector<std::string> ReadInstruments(const std::filesystem::path& file) {
@@ -33,7 +34,7 @@ inline Config LoadConfig(const std::filesystem::path& path, bool read_instrument
     static const std::set<std::string> allowed = {
         "FrontMdAddr", "BrokerID", "UserID", "Password", "UserProductInfo", "Instruments",
         "InstrumentsFile", "FlowPath", "DataDirectory", "StatusIntervalSeconds",
-        "ConnectTimeoutSeconds", "RetryIntervalSeconds", "SubscriptionBatchSize", "RunSeconds"
+        "ConnectTimeoutSeconds", "RetryIntervalSeconds", "SubscriptionBatchSize", "RunSeconds", "LogInstrumentDetails"
     };
     auto values = ctp::ReadConfigValues(path);
     for (const auto& item : values) {
@@ -57,6 +58,11 @@ inline Config LoadConfig(const std::filesystem::path& path, bool read_instrument
     positive("StatusIntervalSeconds", config.status_interval_seconds, 3600);
     positive("RetryIntervalSeconds", config.retry_interval_seconds, 300);
     positive("SubscriptionBatchSize", config.subscription_batch_size, 100);
+    if (const auto& details = values["LogInstrumentDetails"]; !details.empty()) {
+        if (details != "0" && details != "1")
+            throw std::runtime_error("LogInstrumentDetails must be 0 or 1");
+        config.log_instrument_details = details == "1";
+    }
     return config;
 }
 

@@ -49,7 +49,8 @@ int main(int argc, char** argv) {
         }
         std::signal(SIGINT, HandleSignal);
         std::signal(SIGTERM, HandleSignal);
-        if (!managed) return collector::RunCollector(config, stop_requested);
+        const collector::WatchdogProgress progress;
+        if (!managed) return collector::RunCollector(config, stop_requested, {}, {}, {}, &progress);
 
         const auto current = config.data_directory / "universe/current";
         std::filesystem::path observed;
@@ -79,13 +80,17 @@ int main(int argc, char** argv) {
                 return false;
             }
         };
-        if (!read_change()) ctp::Log("event=waiting_for_managed_universe");
-        while (!stop_requested && config.instruments.empty()) {
-            if (!read_change()) std::this_thread::sleep_for(std::chrono::seconds(1));
+        bool waited = false;
+        while (!stop_requested && !read_change()) {
+            if (!waited) ctp::Log("event=waiting_for_managed_universe");
+            waited = true;
+            progress.Send("waiting_for_universe");
+            std::this_thread::sleep_for(std::chrono::seconds(1));
         }
+        if (waited && !stop_requested) progress.Send("initializing");
         while (!stop_requested) {
             const auto active = config;
-            const auto result = collector::RunCollector(active, stop_requested, {}, read_change, observed.filename().string());
+            const auto result = collector::RunCollector(active, stop_requested, {}, read_change, observed.filename().string(), &progress);
             if (result != 0 || stop_requested) return result;
         }
         return 0;

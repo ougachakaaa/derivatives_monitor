@@ -19,7 +19,7 @@ Skew 审核参考包可保存在数据目录的 `references/analytics/`，由独
 
 - Collector 无 Query/Dashboard 启动依赖。API 不调用管理器；日历不触发开收盘启停。
 - 仓库级 `scripts/deploy.sh up` 是唯一正式 Docker system deployment 入口，首次交互配置、后续复用。它协调各服务构建、预检、启动、状态、日志和停止，但 Collector 的配置与 runtime state 仍归 `collector/`。固定 `DataDirectory=data`、`FlowPath=flow`、`RunSeconds=0`；默认单次登录请求超时 120 秒（首次连接失败保持常驻）、状态日志 10 秒，Market Bar 固定为 15 秒且封口 grace 固定为 1 秒，不是部署配置。构建、测试和权限/配置预检在更新现有容器前完成；固定 Compose 项目按 checkout 与运行目录核对归属。旧容器无运行目录标签时，视为其原 checkout 的默认目录。
-- Docker 使用 `unless-stopped`，Collector 直接接收 SIGTERM，停止宽限 60 秒。`stop` 保留数据；故障可能反复重启，必须通过日志/退出码/重启计数判断，不把 running 当成功行情。
+- Docker 使用 `unless-stopped`，由容器 init 转发 SIGTERM 给 Collector 包装器，容器停止宽限 60 秒。参数见[下文](#docker-heartbeat-recovery)。`stop` 保留数据；故障可能反复重启，必须通过日志/退出码/重启计数判断，不把 running 当成功行情。
 - Docker 日志每份 10MB、保留三份。`logs` 的退出不停止采集；更新前按需要导出旧容器日志。
 - 原生管理器使用三个用户 systemd 服务及 universe 定时器，并按 [Universe Tool Contract](../../collector/scripts/CONTRACT.md#保留发布与失败)的发布结果决定是否正常重启活跃 Collector；手工 `up` 则启用并重启三个服务。08:45/09:00/09:15 与 20:40/21:00/21:15 为更新/重试点。此 Python 管理工具不进入 C++ 采集运行时。
 - 原生 Collector 非人工退出后由 systemd 等待 10 秒重启，Query/Dashboard 保持异常退出重启；停止宽限 60 秒。Collector 的主循环自动恢复参数见[下文](#native-heartbeat-recovery)。WSL 停止或 Windows 睡眠时不能继续采集。用户管理器下次启动可能拉起已启用服务，长期禁用见操作手册。
@@ -37,6 +37,24 @@ Skew 审核参考包可保存在数据目录的 `references/analytics/`，由独
 - 每种正式部署方式必须声明 heartbeat stale 阈值、检查间隔/超时、启动宽限、终止宽限及强制终止、重启等待/退避和限制策略，并给出从主循环失去进展到新 Collector 进程启动的时间上界。该上界不等于外部 CTP 可用或首根行情到达的时间保证；实际恢复采集须另验。
 - CTP disconnect、login 未完成或订阅恢复中不等于 Runtime failure；只要主循环正常推进，就由 Collector reconnect/login/resubscribe，不因 session down 重启进程。人工 stop 的停止意图须保留。
 - Docker restart policy 与 healthcheck 各自存在不构成上述完整闭环；原生异常退出重启也不能单独证明能够处理主循环 stall。两种部署方式分别验收实际恢复动作。
+
+<a id="docker-heartbeat-recovery"></a>
+
+### Docker heartbeat 自动恢复
+
+Compose 容器 init 回收子进程并转发信号。Python 标准库包装器每次只启动一个 Collector 和一个专用进程组，由 Docker Engine 独占重启职责。包装器从每次创建的私有 socket pair 接收主循环在既有 Runtime 发布路径结束后发送的进展、发布结果、Run 和单调时间。旧 Runtime SQLite 记录无法绑定新进程。进程身份以本次父子通道和 Docker 启动记录确认，Run 以本次成功提交确认；Universe generation 和 CTP connection 分别按加载事件和会话生命周期核对。部署 healthcheck 查询包装器的内存状态。只读 Runtime/Query 的 UTC 诊断及 Coverage 对账见 [Raw Boundary](raw-boundary.md#运行库与发布)。
+
+| 参数 | Docker 策略 |
+|---|---|
+| 启动和首次清单 | 15 秒内收到首次成功发布或完成首次清单检查。可继续等待有效清单，每次完成检查才发送进展。等待后首次有效清单允许一次 15 秒 Run 初始化宽限。 |
+| 运行与换月 | 单调进展窗口 10 秒。相同合约集保留 Run。集合改变时，主循环报告原 Run 正常切换，并以新 Run 的成功发布完成绑定，沿用原进展窗口。 |
+| 检查 | 每秒检查，非阻塞进展消息与有界读取，连续两次失败确认。Docker 健康探测间隔 5 秒、超时 3 秒、3 次失败、启动期 10 秒；探测端本地 socket 超时 200 毫秒。 |
+| 写入异常 | 已绑定 Run 的 Runtime 发布持续失败时，主循环可继续 Market 提交并重试。10 秒无成功发布时，Docker 诊断报告发布过期。真正的主循环 stall 才触发 watchdog 终止。Coverage 不控制进程重启。Market 持久失败沿用非零退出。 |
+| 终止与退出 | watchdog 向进程组发 TERM，最多等 30 秒，仍未退出时 KILL，回收最多等 2 秒。异常零退出映射 70，watchdog 故障 71，包装器启动/运行错误 72。保留 Collector 非零退出码，信号退出使用 128 加信号号。 |
+| 重启与退避 | 每次故障退出前冷却 10 秒，Docker Engine 按 `unless-stopped` 重启。Engine 退避从 100 毫秒起，最高 60 秒，正常运行至少 10 秒后复位。持久化故障允许反复恢复尝试。 |
+| 人工 stop/restart/down | 人工停止优先于故障和冷却，TERM 处理最多等待 55 秒，必要时强杀。包装器正常停止返回 0，强杀返回 137。Docker 保留人工停止意图。共享 writer 锁跨容器实例仍适用。 |
+
+预算从主循环失去进展到新进程启动，稳态 **115 秒**，启动故障 **120 秒**，包含检查、TERM/KILL、回收、冷却和最多 60 秒 Engine 退避。该预算以 Engine 和主机可调度、旧进程可回收为前提；行情恢复和首笔 Market 提交另行测量。墙钟跳变影响既有 UTC 诊断，watchdog 的进展超时使用单调时钟。
 
 <a id="native-heartbeat-recovery"></a>
 

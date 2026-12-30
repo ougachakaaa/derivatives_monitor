@@ -1,6 +1,7 @@
 """TEST DOUBLE full-stack exercises for WP2. All writes use an isolated Compose project."""
 import argparse
 from contextlib import closing
+from datetime import datetime, timezone
 from collections import Counter, defaultdict
 import json
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import statistics
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.request import urlopen
 
@@ -42,7 +44,53 @@ def memory_mib(row):
 
 
 def measurements(values):
-    return {'mean': round(statistics.mean(values), 3), 'max': round(max(values), 3)} if values else None
+    if not values:
+        return None
+    quantiles = statistics.quantiles(values, n=100, method='inclusive') if len(values) > 1 else values * 99
+    return {'mean': round(statistics.mean(values), 3), 'max': round(max(values), 3),
+            **{f'p{p}': round(quantiles[p - 1], 3) for p in (50, 95, 99)}}
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def log_size(log, seconds):
+    count = len(log.encode())
+    return dict(bytes=count, lines=len(log.splitlines()), seconds=round(seconds, 3),
+                bytes_per_second=round(count / seconds, 2))
+
+
+def disk_sizes(data):
+    return dict(market=sum(size_bytes(path) for path in data.glob('[0-9]*.sqlite')),
+                wal=sum(size_bytes(path) for path in data.glob('*.sqlite-wal')),
+                runtime=size_bytes(data / 'collector-runtime.sqlite'),
+                coverage=size_bytes(data / '.collector-coverage.tsv'),
+                universe=sum(size_bytes(path) for path in (data / 'universe/generations').rglob('*')),
+                free_bytes=os.statvfs(data).f_bavail * os.statvfs(data).f_frsize)
+
+
+def proc_watchdog(container):
+    script = """
+from pathlib import Path
+for directory in Path('/proc').iterdir():
+    if not directory.name.isdecimal():
+        continue
+    try:
+        args = (directory / 'cmdline').read_bytes().split(bytes(1))
+        if args[1:2] == [b'/opt/collector/docker_watchdog.py']:
+            print((directory / 'stat').read_text(), (directory / 'status').read_text(), sep='')
+            break
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        continue
+"""
+    output = command('docker', 'exec', container, 'python3', '-c', script)
+    if not output:
+        return None
+    stat = output.splitlines()[0].split(') ', 1)[1].split()
+    rss = re.search(r'^VmRSS:\s+(\d+)', output, re.M)
+    return dict(ticks=int(stat[11]) + int(stat[12]), rss_kib=int(rss[1]))
+
 
 
 def manifest(data, codes, day):
@@ -78,7 +126,7 @@ def until(test, timeout=40):
     raise RuntimeError('TEST DOUBLE condition timed out')
 
 
-def run(size, sdk, work):
+def run(size, sdk, work, args):
     work.mkdir()
     work.chmod(0o700)
     data = work / 'data'
@@ -96,28 +144,56 @@ def run(size, sdk, work):
     original_generation = manifest(data, codes, day)
     project = f'dm-wp2-{work.parent.name.split("-")[-1]}-{size}'
     override = work / 'override.json'
-    override.write_text(json.dumps({'services': {
+    services = {
         'collector': {'environment': {'LD_PRELOAD': '/opt/test/libfake_md.so',
                                       'DM_TEST_CONTROL': '/app/flow/control', 'DM_TEST_SCENARIO': 'wp2-scale'},
                       'volumes': [f'{sdk}:/opt/test/libfake_md.so:ro', f'{control}:/app/flow/control:ro']},
         'universe': {'command': ['--data-dir', '/data', '--watch', '--if-needed'], 'network_mode': 'none'}
-    }}))
+    }
+    for service in ('collector', 'query', 'dashboard'):
+        image = getattr(args, f'{service}_image')
+        if image:
+            services.setdefault(service, {})['image'] = image
+    if args.profile_runtime:
+        services['collector']['environment']['DM_RUNTIME_PROFILE'] = '1'
+    if args.limits:
+        for service, cpus, memory in (('collector', .95, '768m'), ('universe', .35, '256m'),
+                                      ('query', .50, '768m'), ('dashboard', .20, '256m')):
+            services.setdefault(service, {}).update(cpus=cpus, mem_limit=memory)
+    override.write_text(json.dumps({'services': services}))
     env = dict(os.environ, COLLECTOR_DIR=str(work), COLLECTOR_UID=str(os.getuid()),
                COLLECTOR_GID=str(os.getgid()), QUERY_PORT=port(), DASHBOARD_PORT=port())
 
-    def compose(*args, stdin=None):
-        return command('docker', 'compose', '-p', project, '-f', str(ROOT / 'compose.yaml'),
-                       '-f', str(override), *args, env=env, stdin=stdin)
+    def compose(*commands, stdin=None):
+        return command('docker', 'compose', '-p', project, '-f', str(args.compose_file),
+                       '-f', str(override), *commands, env=env, stdin=stdin)
 
     start = time.monotonic()
+    start_iso = now_iso()
     samples = []
     wal_samples = []
     heartbeat_samples = []
+    stop_sampler = threading.Event()
+
+    def sample_heartbeat():
+        while not stop_sampler.is_set():
+            row = snapshot(data)
+            heartbeat = row.get('heartbeat_us')
+            if heartbeat and (not heartbeat_samples or heartbeat != heartbeat_samples[-1][0]):
+                heartbeat_samples.append((heartbeat, time.monotonic()))
+            stop_sampler.wait(.2)
+
+    sampler = threading.Thread(target=sample_heartbeat)
+    sampler.start()
     try:
         compose('up', '-d', '--no-build', '--pull', 'never')
         ids = {service: compose('ps', '-q', service).strip() for service in SERVICES}
         initial = until(lambda: (row if (row := snapshot(data)).get('subscribed_count') == size else None))
-        subscribed_seconds = time.monotonic() - start
+        subscribed_at = time.monotonic()
+        subscribed_iso = now_iso()
+        subscribed_seconds = subscribed_at - start
+        disk_start = disk_sizes(data)
+        watchdog_start = proc_watchdog(ids['collector']) if args.watchdog else None
         def sample_for(seconds):
             deadline = time.monotonic() + seconds
             while time.monotonic() < deadline:
@@ -127,16 +203,20 @@ def run(size, sdk, work):
                 samples.append((float(mapped['collector']['CPUPerc'].strip('%')),
                                 memory_mib(mapped['collector']), sum(memory_mib(r) for r in rows)))
                 wal_samples.append(sum(size_bytes(path) for path in data.glob('*.sqlite-wal')))
-                heartbeat_samples.append(snapshot(data).get('heartbeat_us', 0))
                 time.sleep(1)
-        sample_for(22)
+        sample_for(args.steady_seconds / 2)
         before = snapshot(data)
         control.write_text('disconnect\n')
         until(lambda: snapshot(data).get('connected') == 0)
         control.write_text('normal\n')
         recovered = until(lambda: (row if (row := snapshot(data)).get('subscribed_count') == size
                                    and row['connections'] >= 2 else None))
-        sample_for(22)
+        recovered_at = time.monotonic()
+        sample_for(args.steady_seconds / 2)
+        finished_at = time.monotonic()
+        finished_iso = now_iso()
+        disk_end = disk_sizes(data)
+        watchdog_end = proc_watchdog(ids['collector']) if args.watchdog else None
         after = snapshot(data)
         assert initial['run_id'] == recovered['run_id'] == after['run_id']
         assert after['bars_written'] > before['bars_written'] > 0
@@ -174,7 +254,9 @@ def run(size, sdk, work):
             restored = until(lambda: (row if (row := snapshot(data)).get('target_count') == size else None))
             assert restored['run_id'] != changed['run_id']
             lifecycle = 'same set retained Run, expiry removed the pair and rolled Run, Query confirmed exact targets, stopped stayed stopped, startup loaded latest'
-        log = compose('logs', '--no-color', '--no-log-prefix', 'collector')
+        log = command('docker', 'logs', '--since', start_iso, '--until', finished_iso, ids['collector'])
+        startup_log = command('docker', 'logs', '--since', start_iso, '--until', subscribed_iso, ids['collector'])
+        steady_log = command('docker', 'logs', '--since', subscribed_iso, '--until', finished_iso, ids['collector'])
         (work / 'collector.log').write_text(log)
         reception = None
         if size == 2000:
@@ -189,9 +271,24 @@ def run(size, sdk, work):
                 for reason in json.loads(payload))
             assert db.execute('PRAGMA quick_check').fetchone() == ('ok',)
             assert db.execute('PRAGMA journal_mode').fetchone() == ('wal',)
-        elapsed = (after['updated_us'] - recovered['updated_us']) / 1_000_000
+        elapsed = finished_at - recovered_at
+        wall_elapsed = (after['updated_us'] - recovered['updated_us']) / 1_000_000
+        gaps = [round((b[1] - a[1]) * 1000, 2) for a, b in zip(heartbeat_samples, heartbeat_samples[1:])
+                if subscribed_at <= a[1] < b[1] <= finished_at]
         report = dict(source='TEST DOUBLE', instruments=size, first_full_subscribe_seconds=round(subscribed_seconds, 3),
                       steady_callbacks_per_second=round((after['ticks_received'] - recovered['ticks_received']) / elapsed, 2),
+                      wall_clock_callback_per_second=round((after['ticks_received'] - recovered['ticks_received'])
+                                                           / wall_elapsed, 2) if wall_elapsed > 0 else None,
+                      log_startup=log_size(startup_log, subscribed_seconds),
+                      log_steady=log_size(steady_log, finished_at - subscribed_at),
+                      heartbeat_interval_ms=measurements(gaps), disk_start=disk_start, disk_end=disk_end,
+                      watchdog_start=watchdog_start, watchdog_end=watchdog_end,
+                      limits=args.limits,
+                      runtime_profile={key: measurements([int(n) for line in log.splitlines()
+                                         if 'event=runtime_profile ' in line
+                                         for n in re.findall(rf'\b{key}=(\d+)', line)])
+                                       for key in ('open_schema_us', 'begin_us', 'prepare_us', 'rows_us',
+                                                   'commit_us', 'snapshot_us', 'coverage_us')} if args.profile_runtime else None,
                       collector_cpu_pct=measurements([r[0] for r in samples]),
                       collector_mib=measurements([r[1] for r in samples]),
                       all_services_mib=measurements([r[2] for r in samples]),
@@ -204,11 +301,13 @@ def run(size, sdk, work):
                       collector_log_bytes=len(log.encode()), lifecycle=lifecycle, reception=reception,
                       last_heartbeat_us=after['heartbeat_us'], reconnects=after['disconnections'],
                       peak_sampled_wal_bytes=max(wal_samples),
-                      distinct_sampled_heartbeats=len(set(heartbeat_samples) - {0}))
+                      distinct_sampled_heartbeats=len(gaps) + 1)
         assert report['partial_reasons'].get('event_time_regression', 0) == 0, report
         (work / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps(report), flush=True)
     finally:
+        stop_sampler.set()
+        sampler.join()
         compose('down', '--timeout', '30')
 
 
@@ -216,13 +315,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fake-md', type=Path, required=True)
     parser.add_argument('--size', action='append', type=int, choices=(100, 1200, 2000))
+    parser.add_argument('--compose-file', type=Path, default=ROOT / 'compose.yaml')
+    parser.add_argument('--collector-image')
+    parser.add_argument('--query-image')
+    parser.add_argument('--dashboard-image')
+    parser.add_argument('--steady-seconds', default=44, type=int)
+    parser.add_argument('--limits', action='store_true')
+    parser.add_argument('--watchdog', action='store_true')
+    parser.add_argument('--profile-runtime', action='store_true')
     args = parser.parse_args()
     if not args.fake_md.is_file():
         parser.error('a built TEST DOUBLE shared library is required')
     folder = Path(tempfile.mkdtemp(prefix='wp2-scale-', dir=ROOT / 'artifacts'))
     print(folder, flush=True)
     for count in args.size or (100, 1200, 2000):
-        run(count, args.fake_md.resolve(), folder / str(count))
+        run(count, args.fake_md.resolve(), folder / str(count), args)
 
 
 if __name__ == '__main__':

@@ -28,6 +28,10 @@ struct Statement {
     void Null(int n) { Check(sqlite3_bind_null(stmt, n)); }
     void Time(int n, std::int64_t value) { if (value) Number(n, value); else Null(n); }
     void Run() { if (sqlite3_step(stmt) != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db)); }
+    void Reset() {
+        Check(sqlite3_reset(stmt));
+        Check(sqlite3_clear_bindings(stmt));
+    }
 };
 
 std::string Scalar(sqlite3* db, const std::string& sql) {
@@ -240,7 +244,8 @@ void RuntimeStatusStore::Observe(const RuntimeSnapshot& snapshot, const DailyBar
 }
 
 std::optional<std::int64_t> RuntimeStatusStore::Publish(
-    const RuntimeSnapshot& snapshot, const DailyBarStore& market, ProcessState state, std::int64_t observed_us) {
+    const RuntimeSnapshot& snapshot, const DailyBarStore& market, ProcessState state, std::int64_t observed_us,
+    RuntimeWriteTiming* timing) {
     if (!started_) {
         ctp::Log("event=status_write_failed run_id=", market.RunId(), " message=\"run not created\"");
         return std::nullopt;
@@ -248,11 +253,25 @@ std::optional<std::int64_t> RuntimeStatusStore::Publish(
     Observe(snapshot, market, state, observed_us);
     // A clock step cannot reuse a committed publication identity. History still observes wall time.
     const auto heartbeat_us = std::max(observed_us, last_publication_us_ + 1);
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](Clock::time_point from, Clock::time_point to) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(to - from).count();
+    };
+    auto stage = timing ? Clock::now() : Clock::time_point{};
+    const auto checkpoint = [&](std::int64_t RuntimeWriteTiming::* field) {
+        if (timing) {
+            const auto now = Clock::now();
+            timing->*field = elapsed(stage, now);
+            stage = now;
+        }
+    };
     sqlite3* db = nullptr;
     try {
         db = Open(path_);
         ValidateSchema(db);
+        checkpoint(&RuntimeWriteTiming::open_schema_us);
         Exec(db, "BEGIN IMMEDIATE");
+        checkpoint(&RuntimeWriteTiming::begin_us);
         for (const auto& value : pending_) {
             Statement row(db, "INSERT INTO runtime_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
             int n = 1;
@@ -287,25 +306,31 @@ std::optional<std::int64_t> RuntimeStatusStore::Publish(
             row.Number(22, stats.invalid_event_time); row.Number(23, stats.unknown_instrument);
             row.Number(24, stats.event_time_regressions); row.Run();
         }
-        for (const auto& item : session.instruments) {
-            const auto ai = stats.instruments.find(item.first);
-            const auto si = market.InstrumentStats().find(item.first);
-            const auto a = ai == stats.instruments.end() ? InstrumentAggregationStats{} : ai->second;
-            const auto s = si == market.InstrumentStats().end() ? InstrumentStoreStats{} : si->second;
+        {
+            const auto prepare_started = timing ? Clock::now() : Clock::time_point{};
             Statement row(db, "INSERT INTO instrument_status VALUES(?,?,?,?,?,?,?,?,?,?,?,?)");
-            row.Text(1, item.first); row.Text(2, market.RunId()); row.Number(3, heartbeat_us);
-            row.Text(4, active ? SubscriptionName(item.second.subscription) : "not_sent");
-            row.Number(5, active ? item.second.error_id : 0); row.Number(6, a.ticks_received);
-            row.Time(7, a.last_tick_received_us); row.Number(8, a.callbacks_accepted);
-            row.Number(9, s.bars_written); row.Number(10, s.partial_bars); row.Number(11, a.late_callbacks);
-            row.Number(12, a.invalid_event_time); row.Run();
+            if (timing) timing->prepare_us = elapsed(prepare_started, Clock::now());
+            for (const auto& item : session.instruments) {
+                const auto ai = stats.instruments.find(item.first);
+                const auto si = market.InstrumentStats().find(item.first);
+                const auto a = ai == stats.instruments.end() ? InstrumentAggregationStats{} : ai->second;
+                const auto s = si == market.InstrumentStats().end() ? InstrumentStoreStats{} : si->second;
+                row.Text(1, item.first); row.Text(2, market.RunId()); row.Number(3, heartbeat_us);
+                row.Text(4, active ? SubscriptionName(item.second.subscription) : "not_sent");
+                row.Number(5, active ? item.second.error_id : 0); row.Number(6, a.ticks_received);
+                row.Time(7, a.last_tick_received_us); row.Number(8, a.callbacks_accepted);
+                row.Number(9, s.bars_written); row.Number(10, s.partial_bars); row.Number(11, a.late_callbacks);
+                row.Number(12, a.invalid_event_time); row.Run(); row.Reset();
+            }
         }
         if (!active) {
             Statement finish(db, "UPDATE runs SET ended_us=?,terminal_state=? WHERE run_id=? AND ended_us IS NULL");
             finish.Number(1, observed_us); finish.Text(2, ProcessStateName(state)); finish.Text(3, market.RunId()); finish.Run();
             if (sqlite3_changes(db) != 1) throw std::runtime_error("run termination identity mismatch");
         }
+        checkpoint(&RuntimeWriteTiming::rows_us);
         Exec(db, "COMMIT");
+        checkpoint(&RuntimeWriteTiming::commit_us);
         sqlite3_close(db);
         pending_.clear();
         last_publication_us_ = heartbeat_us;

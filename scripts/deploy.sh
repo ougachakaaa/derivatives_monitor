@@ -90,7 +90,7 @@ check_config() {
         function trim(s) { sub(/^[ \t\r\n]+/, "", s); sub(/[ \t\r\n]+$/, "", s); return s }
         function fail(message) { print "Error: " message > "/dev/stderr"; bad=1 }
         BEGIN {
-            split("FrontMdAddr BrokerID UserID Password UserProductInfo Instruments InstrumentsFile FlowPath DataDirectory StatusIntervalSeconds ConnectTimeoutSeconds RetryIntervalSeconds SubscriptionBatchSize RunSeconds", keys)
+            split("FrontMdAddr BrokerID UserID Password UserProductInfo Instruments InstrumentsFile FlowPath DataDirectory StatusIntervalSeconds ConnectTimeoutSeconds RetryIntervalSeconds SubscriptionBatchSize RunSeconds LogInstrumentDetails", keys)
             for (i in keys) allowed[keys[i]]=1
         }
         { line=trim($0) }
@@ -175,7 +175,7 @@ status() {
         printf '%s: ' "$service"
         docker inspect --format 'status={{.State.Status}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}} restart_count={{.RestartCount}} last_exit_code={{.State.ExitCode}}' "$cid"
     done
-    compose logs --no-color --tail 100 collector | awk '/event=(runtime_status|persistence_failed|collector_failed|fatal)/ {print}'
+    compose logs --no-color --tail 100 collector | awk '/event=(runtime_status|watchdog[^ ]*|status_write_failed|coverage_write_failed|persistence_failed|collector_failed|fatal)/ {print}'
 }
 
 [[ $# -ge 1 ]] || { usage >&2; exit 2; }

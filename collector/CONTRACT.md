@@ -18,7 +18,7 @@
 - `FrontMdAddr` 必填；`BrokerID` 与 `UserProductInfo` 按接入方要求填写。
 - 订阅代码由 `Instruments`、可选 `InstrumentsFile` 或重复的 `--instrument CODE` 提供；命令行覆盖文件，文件覆盖 `Instruments`。结果必须非空、精确、去重。
 - `DataDirectory` 默认 `data`；`FlowPath` 默认 `flow` 且每个运行实例使用独立目录。相对路径以配置文件目录为基准。
-- Bar 周期固定为 15 秒且不可配置；未列出的配置键必须拒绝。`StatusIntervalSeconds` 默认 `10`，`ConnectTimeoutSeconds` 默认 `20`，`RetryIntervalSeconds` 默认 `5`，`SubscriptionBatchSize` 默认 `100`。`RunSeconds` 默认 `0`，表示持续运行。
+- Bar 周期固定为 15 秒且不可配置；未列出的配置键必须拒绝。`StatusIntervalSeconds` 默认 `10`，`ConnectTimeoutSeconds` 默认 `20`，`RetryIntervalSeconds` 默认 `5`，`SubscriptionBatchSize` 默认 `100`。`RunSeconds` 默认 `0`，表示持续运行。`LogInstrumentDetails` 接受 `0` 或 `1`，缺省为 `0`。
 - CLI 为 `--config PATH`、可重复的 `--instrument CODE`、`--run-seconds N`、`--check-config` 和 `--help`。
 
 ## Event time 与 bucket
@@ -64,7 +64,7 @@
 - Collector 必须在每次进程启动时持久记录新 run，独立于登录、首根 Bar 和正常 shutdown，且成功创建是正式采集的前置条件；生命周期 authority 归 Runtime DB，Market 日库只保留 provenance。精确职责见 [Runs](../docs/contracts/collector-health.md#runs)，存储及失败协议见 [Raw Boundary](../docs/contracts/raw-boundary.md#运行库与发布)，当前实现差距见 [Acceptance](../docs/acceptance.md#collector-第一阶段可靠性缺口)。
 - 主循环负责独立于行情活动的历史观察发布，遵守 [Runtime Snapshots](../docs/contracts/collector-health.md#runtime-snapshots)的自然窗口、时间域和计数语义。Tick 按合法接收计数，Market Bar 及 partial 仅在成功 commit 后计入对应 Runtime interval；不从 event-time bucket 或当前交易日累计数推算窗口活动。
 - 主循环停止推进属于 Runtime failure，外部 supervisor 按 [Deployment](../docs/contracts/deployment.md#runtime-自动恢复)恢复进程；CTP session failure 仍由本 Collector reconnect/login/resubscribe。Run 创建失败必须非零退出；运行期 publication 失败回滚并保留 pending 历史以重试，继续 Market collection，终止时尽力事务发布结束事实。历史能力与现有实现的差距由 [Acceptance](../docs/acceptance.md#collector-第一阶段可靠性缺口)记录，不以目标义务声明实现完成。
-- 日志和诊断使用 callback/bar 词汇，至少包含 run ID、连接/登录/断线/重连、逐合约订阅、`callbacks_accepted`、`bars_written`、`partial_bars`、`late_callbacks`、非法 day/event-time、最近接收/成功提交时间及持久化错误；不得输出凭据。
+- 日志和诊断使用 callback/bar 词汇，至少包含 run ID、连接/登录/断线/重连、订阅批次与状态汇总、`callbacks_accepted`、`bars_written`、`partial_bars`、`late_callbacks`、非法 day/event-time、最近接收/成功提交时间及持久化错误。失败或超时保留逐合约明细。`LogInstrumentDetails=1` 增加成功回执及周期逐合约日志。逐合约 Runtime 事实始终发布。日志不得输出凭据。
 - 独立运行库的共享字段和 freshness 见 [Raw Boundary](../docs/contracts/raw-boundary.md#collector-运行诊断协议)。连接、订阅、callback、Bar commit 和市场时段是不同证据。
 - 核心聚合、四个自然边界、ActionDay 午夜、TradingDay 切换、baseline、partial 恢复、event regression/late event、事务冲突、停止和 SDK 生命周期必须可用明确标记的 TEST DOUBLE 离线验证。
 - 实盘连接、真实订阅和真实持续行情分别记录证据。前置不可达或非交易时段只能报告已验证部分；空库、登录成功或模拟行情均不能证明本契约。

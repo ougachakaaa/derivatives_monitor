@@ -45,7 +45,8 @@ void Report(const RuntimeSnapshot& snapshot, const DailyBarStore& store, bool de
 } // namespace
 
 int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, ApiPtr api,
-                 const std::function<bool()>& reload, const std::string& generation) {
+                 const std::function<bool()>& reload, const std::string& generation,
+                 const WatchdogProgress* progress) {
     const bool injected = static_cast<bool>(api);
     const std::string source = api ? "TEST DOUBLE - injected API" : std::string("CTP ") + CThostFtdcMdApi::GetApiVersion();
     DailyBarStore store(config.data_directory, config.instruments, source);
@@ -107,14 +108,19 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
             throw;
         }
     };
+    const auto* profile_setting = std::getenv("DM_RUNTIME_PROFILE");
+    const bool profile = profile_setting && std::string_view(profile_setting) == "1";
     const auto publish = [&](ProcessState state) {
+        const auto snapshot_started = std::chrono::steady_clock::now();
         const auto snapshot = session->Snapshot();
         const auto write_started = std::chrono::steady_clock::now();
-        const auto published_us = runtime_status.Publish(snapshot, store, state);
+        RuntimeWriteTiming timing;
+        const auto published_us = runtime_status.Publish(snapshot, store, state, NowUs(), profile ? &timing : nullptr);
         if (config.instruments.size() >= 100)
             ctp::Log("event=runtime_write run_id=", store.RunId(), " write_us=",
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - write_started).count());
+        const auto coverage_started = std::chrono::steady_clock::now();
         if (published_us) {
             const auto pending = config.data_directory / ".collector-coverage.tmp";
             std::ofstream output(pending, std::ios::trunc);
@@ -130,8 +136,17 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
             if (!output || error) ctp::Log("event=coverage_write_failed run_id=", store.RunId(),
                                            " heartbeat_us=", *published_us);
         }
+        if (profile && published_us)
+            ctp::Log("event=runtime_profile run_id=", store.RunId(), " open_schema_us=", timing.open_schema_us,
+                " begin_us=", timing.begin_us, " prepare_us=", timing.prepare_us, " rows_us=", timing.rows_us,
+                " commit_us=", timing.commit_us, " snapshot_us=",
+                std::chrono::duration_cast<std::chrono::microseconds>(write_started - snapshot_started).count(),
+                " coverage_us=", std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - coverage_started).count());
         aggregator.PruneRuntimeIntervalsBefore(runtime_status.CurrentIntervalStartUs());
         store.PruneRuntimeIntervalsBefore(runtime_status.CurrentIntervalStartUs());
+        if (progress && (state == ProcessState::Starting || state == ProcessState::Running))
+            progress->Send("runtime", store.RunId(), published_us.value_or(0));
     };
     try {
         publish(ProcessState::Starting);
@@ -159,12 +174,13 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
                 publish(logged_in_ms < 0 ? ProcessState::Starting : ProcessState::Running);
                 next_heartbeat_ms = now_ms + 1000;
                 if (reload && reload()) {
+                    if (progress) progress->Send("switching_run", store.RunId());
                     switched = true;
                     break;
                 }
             }
             if (now_ms >= next_status_ms) {
-                Report(session->Snapshot(), store, injected || config.instruments.size() <= 100);
+                Report(session->Snapshot(), store, config.log_instrument_details);
                 next_status_ms = now_ms + config.status_interval_seconds * 1000;
             }
             if (config.run_seconds > 0 && logged_in_ms >= 0 &&
@@ -177,7 +193,7 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
             while (NowUs() < *deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         flush();
-        Report(session->Snapshot(), store, injected || config.instruments.size() <= 100);
+        Report(session->Snapshot(), store, config.log_instrument_details);
         try { store.Finish(); }
         catch (const std::exception& error) {
             ctp::Log("utc_us=", NowUs(), " event=persistence_failed run_id=", store.RunId(),

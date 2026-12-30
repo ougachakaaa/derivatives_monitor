@@ -18,6 +18,7 @@ python3 tests/run.py native-recovery
 python3 tests/run.py browser
 python3 tests/run.py packaging
 python3 tests/run.py docker
+python3 tests/run.py docker-recovery
 ```
 
 | Profile | 前提与动作 |
@@ -31,8 +32,11 @@ python3 tests/run.py docker
 | `browser` | `native` 范围加 Playwright 浏览器闭环 |
 | `packaging` | 用三个 Dockerfile 的 `context-audit` 导出实际上下文，按模块 policy 核对精确文件与字节 |
 | `docker` | 包含 `packaging`，再通过隔离 Compose 项目验证进程生命周期、Nginx 代理、只读挂载与 v2 Market Bar 持久化。HTTP 测试同时记录[当前 v2 读取边界](../docs/acceptance.md) |
+| `docker-recovery` | 以真实 Docker Engine、独立项目和 TEST DOUBLE MdApi 验证自动恢复、重复失败、人工停止、清单切换、墙钟及隔离存储故障。需要 Docker Compose 和 C/C++ 编译工具。 |
 
 每个 profile 独立；缺依赖、跳过或零项测试按 `NOT_RUN` 处理，不能由其他 profile 的通过替代。`browser` 已覆盖 native HTTP，无需为同一版本重复运行 `native`。报告写入 `artifacts/verification/<UTC>-<profile>-<id>/`。
+
+`docker-recovery` 在 `artifacts/wp3-recovery-*/evidence.json` 记录故障与恢复事件，保留隔离数据供校验。使用 `python3 -m tests.wp2_scale --fake-md collector/build/Release/libfake_md.so --steady-seconds 180 --watchdog` 复跑规模测试，正式镜像标签之外可用 `--compose-file` 和 `--collector-image` 对比基线。`--limits` 使用 2 vCPU、2 GiB 的四服务容器配额，`--profile-runtime` 收集额外的 Runtime 分段耗时。Collector 测量模式由隔离运行显式设置 `DM_RUNTIME_PROFILE=1`。
 
 `native-recovery` 需要数分钟，真实 systemd 验证的 TEST DOUBLE 配置、unit、日志、Runtime/Market 数据和 `evidence.json` 保存在 `artifacts/native-recovery/<id>/`，路径记录在对应 step 日志。用 monotonic clock 核对恢复时间；结束、失败或中断均清理本次 unit，保留隔离数据证据。缺少 user manager 明确为 `NOT_RUN`；本 profile 不证明真实 CTP 或 Docker 自动恢复。
 

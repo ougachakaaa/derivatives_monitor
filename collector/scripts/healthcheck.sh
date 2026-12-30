@@ -2,7 +2,7 @@
 # Main-loop liveness only. Market inactivity is not a failure.
 set -eu
 # Optional native arguments: minimum run started_us, then the bound run_id.
-# Native mode prints the accepted run_id; the original Docker interface stays silent.
+# Native mode prints the accepted run_id; standalone execution stays silent on success.
 status=${1:-/app/data/collector-runtime.sqlite}
 minimum=${2:-0}
 expected=${3:-}

@@ -34,6 +34,7 @@ collector/src/app/**
 !collector/src/app/main.cpp
 !collector/src/app/runtime.cpp
 !collector/src/app/runtime.hpp
+!collector/src/app/watchdog_progress.hpp
 !collector/src/config/
 collector/src/config/**
 !collector/src/config/config.hpp
@@ -70,6 +71,7 @@ collector/tests/**
 !collector/scripts/
 collector/scripts/**
 !collector/scripts/healthcheck.sh
+!collector/scripts/docker_watchdog.py
 !collector/scripts/verify.sh
 
 # Defense in depth for secrets and runtime state.

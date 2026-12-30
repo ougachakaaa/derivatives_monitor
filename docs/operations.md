@@ -54,7 +54,7 @@ install -d -m 700 -- "$COLLECTOR_DIR"
 
 首次可交互建配置，或在运行目录准备权限为 `0600` 的 `config.ini`。复用原生配置时，先将需要的已发布合约清单复制到独立目录，确认 `InstrumentsFile` 以容器内配置所在位置解析，且位于已挂载的数据目录。保留原生 Market DB、Runtime DB 和 flow。部署脚本会报告实际宿主地址。Windows 浏览器用该地址打开页面，并核对 Dashboard 的 `/healthz`、同源 `/api/health`、Query 的 `/healthz` 与 `/docs`。管理同一 Docker 部署时保持相同目录和端口设置。
 
-更新前可将各服务当前镜像 ID 分别打上本地回滚标签，并留存当前 Compose 版本和配置。若更新后的服务有故障，先用部署入口停止本项目，再把保留的镜像标回 Compose 对应的 `derivatives-monitor-*:local` 标签。在配置与镜像兼容的前提下，使用当前 checkout 的 Compose 文件和相同目录、端口与 UID/GID 执行 `docker compose -p derivatives-monitor -f compose.yaml up -d --no-build --pull never`，然后复核健康、数据完整性与浏览器访问。运行前须导出 `COLLECTOR_DIR`、`COLLECTOR_UID=$(id -u)` 和 `COLLECTOR_GID=$(id -g)`，并先通过部署入口的 `status` 核对归属。遇到不兼容的持久库，停在故障排查并保留库、WAL 和 SHM。
+更新前可将各服务当前镜像 ID 分别打上本地回滚标签，并留存当前 Compose 版本和配置。若更新后的服务有故障，先用部署入口停止本项目，再把保留的镜像标回 Compose 对应的 `derivatives-monitor-*:local` 标签。在配置与镜像兼容的前提下，使用与保留镜像对应版本的 Compose 文件和相同目录、端口与 UID/GID 执行 `docker compose -p derivatives-monitor -f compose.yaml up -d --no-build --pull never`，然后复核健康、数据完整性与浏览器访问。运行前须导出 `COLLECTOR_DIR`、`COLLECTOR_UID=$(id -u)` 和 `COLLECTOR_GID=$(id -g)`，并先通过部署入口的 `status` 核对归属。遇到不兼容的持久库，停在故障排查并保留库、WAL 和 SHM。
 
 `logs` 跟随项目各服务日志，`status` 查看项目各服务状态、重启次数和采集摘要，`stop` 正常停止并保留数据，`verify YYYYMMDD` 在隔离容器中只读检查指定交易日。不要同时运行 native Collector 和 Docker Collector 写同一数据目录。若需保留 Query/Dashboard 而只停止容器 Collector：
 
@@ -62,7 +62,9 @@ install -d -m 700 -- "$COLLECTOR_DIR"
 docker stop --time 60 "$(docker ps -q --filter label=com.docker.compose.project=derivatives-monitor --filter label=com.docker.compose.service=collector)"
 ```
 
-恢复采集仍执行 `./scripts/deploy.sh up`。Compose、镜像输入、挂载和停止宽限的精确约束见 [Deployment Contract](contracts/deployment.md)。
+恢复采集仍执行 `./scripts/deploy.sh up`。对自动恢复，从 `watchdog_runtime_failed`、`watchdog_terminate` 和必要时的 `watchdog_force_kill` 核对旧进程退出，再以新 `watchdog_run_bound`、订阅和 `bar_commit` 核对恢复。 `runtime_publication_stale` 时用 `status_write_failed` 和独立的 Market commit 诊断。精确规则见 [Docker heartbeat 恢复](contracts/deployment.md#docker-heartbeat-recovery)。
+
+磁盘告警时只读核对剩余空间、日库/WAL、运行库、清单和日志大小。若 Market 写入失败反复重启，可先人工停止 Collector 并保留 Query 供只读诊断。保留已有日库、WAL 和 Runtime，修复存储后再恢复采集。需要逐合约成功日志时，按 [Collector 配置契约](../collector/CONTRACT.md#行情接入与配置接口)临时启用明细。Compose、镜像输入、挂载和停止宽限的精确约束见 [Deployment Contract](contracts/deployment.md)。
 
 日常分别检查主循环心跳、连接/登录、逐合约订阅、最后 callback 接收/Bar 提交、源 TradingDay 和清单/日历版本；查看 `bar_commit` 与两次只读 Bar 行数/最近 bucket 和 event time 确认推进。市场 CLOSED/BREAK、不活跃合约无推送、订阅失败与进程健康是不同状态，计数与证据口径见 [Raw Boundary](contracts/raw-boundary.md#collector-运行诊断协议)，不要在它们之间直接互推。
 

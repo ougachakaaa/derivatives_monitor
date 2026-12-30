@@ -35,4 +35,4 @@ Collector unit 使用 `native_watchdog.py --database PATH -- COLLECTOR --config 
 
 ## Container helpers
 
-`healthcheck.sh` 和 `verify.sh` 是 Collector 镜像的明确 build inputs，由仓库级 `scripts/deploy.sh` 调用链使用，不是另一套部署入口。宿主侧状态、日志与指定交易日验证命令见 [Operations](../../docs/operations.md#docker-compose-部署)。
+Docker watchdog、`healthcheck.sh` 和 `verify.sh` 是 Collector 镜像的明确 build inputs，由仓库级 `scripts/deploy.sh` 调用链使用，不是另一套部署入口。Docker 自动恢复使用 [Compose 包装器](../../docs/contracts/deployment.md#docker-heartbeat-recovery)。宿主侧状态、日志与指定交易日验证命令见 [Operations](../../docs/operations.md#docker-compose-部署)。

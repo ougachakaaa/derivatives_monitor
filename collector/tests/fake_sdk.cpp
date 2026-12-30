@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <net/if.h>
 #include <thread>
 
 namespace {
@@ -13,6 +14,7 @@ std::string Control() {
     std::ifstream input(path);
     std::string value;
     std::getline(input, value);
+    if (value == "network" && if_nametoindex("eth0") == 0) return "disconnect";
     return value.empty() ? "normal" : value;
 }
 
@@ -69,7 +71,7 @@ public:
                             if (step == 0) spi->OnFrontConnected();
                             if (first && step == 36) { subscribed = false; spi->OnFrontDisconnected(0x1001); }
                         }
-                        if (subscribed) {
+                        if (subscribed && control != "no-feed" && control != "partial-no-feed") {
                             if (night_) {
                                 for (const auto& id : targets_) {
                                     const bool metal = id.rfind("au", 0) == 0 || id.rfind("ag", 0) == 0;
@@ -101,8 +103,15 @@ public:
                                 UseCurrentEventTime(tick, day, step);
                                 tick.Volume = step;
                                 tick.Turnover = step * 100.0;
-                                spi->OnRtnDepthMarketData(&tick);
-                                if (control == "stall" && step % 20 == 0)
+                                if (recovery_) {
+                                    for (const auto& id : targets_) {
+                                        ctp::CopyField(tick.InstrumentID, id);
+                                        spi->OnRtnDepthMarketData(&tick);
+                                    }
+                                } else {
+                                    spi->OnRtnDepthMarketData(&tick);
+                                }
+                                if ((control == "stall" || control == "stall-term") && step % 20 == 0)
                                     ctp::Log("event=test_double_callback_during_stall");
                             }
                         }
@@ -124,6 +133,10 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             if (control == "subscription-failed") return 7;
             for (int i = 0; i < count; ++i) {
+                if (control == "partial-no-feed" && i == 0) {
+                    SubscriptionReply(ids[i], 9);
+                    continue;
+                }
                 if (scale_ && i == 0 && transient_.insert(ids[i]).second) {
                     SubscriptionReply(ids[i], 90);
                     continue;
@@ -133,16 +146,18 @@ public:
             }
             subscribed = true;
         }
-        if (control == "stall") {
+        if (control == "stall" || control == "stall-term") {
             ctp::Log("event=test_double_main_stall");
             // Main-loop SDK call stalls, while the callback worker keeps delivering ticks.
-            for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+            while (control == "stall" || Control() == "stall-term")
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         return 0;
     }
 private:
     const bool no_front_ = std::getenv("DM_TEST_SCENARIO") && std::string(std::getenv("DM_TEST_SCENARIO")) == "no-front";
     const bool night_ = std::getenv("DM_TEST_SCENARIO") && std::string(std::getenv("DM_TEST_SCENARIO")) == "shfe-night";
+    const bool recovery_ = std::getenv("DM_TEST_SCENARIO") && std::string(std::getenv("DM_TEST_SCENARIO")) == "wp3-recovery";
     const bool scale_ = std::getenv("DM_TEST_SCENARIO") && std::string(std::getenv("DM_TEST_SCENARIO")) == "wp2-scale";
     std::set<std::string> targets_, transient_;
     std::string previous_control_;

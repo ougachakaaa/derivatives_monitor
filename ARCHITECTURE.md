@@ -69,6 +69,8 @@ Collector Run 生命周期的 authority 位于 Runtime DB；Raw 日库的 runs �
 
 正式 runtime 由独立的 C++ Collector、Python Query/FastAPI 和 React Dashboard 组成。原生 systemd 通过 Vite 服务页面，Docker Compose 通过 Nginx 服务构建产物。Docker 的 Universe 服务独立维护清单，原生部署由对应的用户定时服务运行工具。两套部署入口共享上述组件边界，但具体进程、挂载、端口、构建输入和生命周期规则由 [Deployment Contract](docs/contracts/deployment.md)定义，实际命令见 [Operations](docs/operations.md)及模块 README。
 
+Docker Collector 由容器内包装器启动，主循环通过本次进程专用通道报告 Runtime 发布和进展。Docker Engine 重启失效容器，Market 与 Runtime 目录在容器之外保留。部署探测不额外读 SQLite。身份、阶段和时间边界见 [Docker 自动恢复契约](docs/contracts/deployment.md#docker-heartbeat-recovery)。
+
 native Collector unit 由部署侧 Python 标准库包装器启动 C++ 子进程，包装器只读主循环 Runtime heartbeat 并终止失效进程，由 systemd 创建下一 Process。该监控属于部署层，不向 C++ 采集链路引入 Python 或 Query 依赖；身份、信号和恢复参数由 [Native 自动恢复契约](docs/contracts/deployment.md#native-heartbeat-recovery)拥有。
 
 本地 developer runner 的职责属于开发工具层，只组合现有组件进程，不进入业务数据流，也不成为持久部署管理器。其会话所有权由 [Developer Runner Contract](docs/contracts/developer-runner.md#repository-developer-runner-contract)规定；实现状态见 [Acceptance](docs/acceptance.md)。这一边界不新增业务组件或改变上文数据所有权。

@@ -12,12 +12,14 @@ services:
       target: runtime
     user: "${COLLECTOR_UID:?Run scripts/deploy.sh}:${COLLECTOR_GID:?Run scripts/deploy.sh}"
     working_dir: /app
+    entrypoint: ["/usr/bin/python3", "/opt/collector/docker_watchdog.py"]
+    init: true
     command: ["--config", "/app/config.ini", "--managed-universe"]
     restart: unless-stopped
     stop_signal: SIGTERM
     stop_grace_period: 60s
     healthcheck:
-      test: ["CMD", "/bin/sh", "/opt/collector/healthcheck.sh"]
+      test: ["CMD", "/usr/bin/python3", "/opt/collector/docker_watchdog.py", "--healthcheck"]
       interval: 5s
       timeout: 3s
       retries: 3

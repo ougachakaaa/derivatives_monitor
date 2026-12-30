@@ -59,6 +59,19 @@ def profiles(profile):
                          step('docker-read-path', ['bash', 'tests/read_path_docker_smoke.sh'], requires=['docker'], timeout=1800),
                          step('docker-collector', ['bash', 'collector/tests/docker_smoke.sh'], requires=['docker'], timeout=1800)]
     checks += build_steps()
+    if profile == 'docker-recovery':
+        return checks + [
+            step('recovery-image', ['docker', 'build', '-f', 'collector/Dockerfile',
+                                    '-t', 'derivatives-monitor-collector:recovery-test', '.'],
+                 requires=['docker'], timeout=1800),
+            step('recovery-query', ['docker', 'build', '-f', 'query/Dockerfile',
+                                    '-t', 'derivatives-monitor-query:recovery-test', '.'],
+                 requires=['docker'], timeout=1800),
+            step('docker-recovery', [sys.executable, '-m', 'tests.wp3_docker_recovery',
+                                    '--image', 'derivatives-monitor-collector:recovery-test',
+                                    '--query-image', 'derivatives-monitor-query:recovery-test',
+                                    '--fake-md', BUILD / 'libfake_md.so'],
+                 requires=['docker', 'cc', BUILD / 'libfake_md.so'], timeout=1800)]
     if profile == 'native-recovery':
         return checks + [step('ctest', ['ctest', '--test-dir', BUILD, '--output-on-failure']),
                          step('native-watchdog', [sys.executable, '-m', 'unittest',
@@ -162,7 +175,7 @@ def git(*args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', choices=('docs', 'analytics-contract', 'analytics', 'offline',
-                                            'native', 'native-recovery', 'browser', 'packaging', 'docker'))
+                                            'native', 'native-recovery', 'browser', 'packaging', 'docker', 'docker-recovery'))
     args = parser.parse_args()
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     folder = ROOT / 'artifacts/verification' / (timestamp + '-' + args.profile + '-' + uuid.uuid4().hex[:8])

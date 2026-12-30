@@ -94,9 +94,10 @@ void CtpSession::OnRspSubMarketData(CThostFtdcSpecificInstrumentField* instrumen
                     error == 9 ? "permission_denied" : error == 16 ? "instrument_not_found" : "instrument_not_trading");
             }
         }
-        Log("event=subscription_response instrument=", id, " error_id=", error,
-            " attempt=", value.attempts, " ambiguous=", value.ambiguous,
-            " state=", SubscriptionName(value.subscription));
+        if (error || value.attempts > 1 || config_.log_instrument_details)
+            Log("event=subscription_response instrument=", id, " error_id=", error,
+                " attempt=", value.attempts, " ambiguous=", value.ambiguous,
+                " state=", SubscriptionName(value.subscription));
     });
 }
 
@@ -131,6 +132,7 @@ void CtpSession::Pump(std::int64_t now_ms) {
     int login_id = 0;
     std::uint64_t connection = 0;
     std::vector<std::string> subscriptions;
+    std::size_t retries = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (fenced_ || !status_.connected) return;
@@ -166,6 +168,7 @@ void CtpSession::Pump(std::int64_t now_ms) {
                         if (value.subscription != state || (state == Subscription::Failed &&
                             (!value.retry_ms || now_ms < value.retry_ms))) continue;
                         subscriptions.push_back(item.first);
+                        retries += state == Subscription::Failed;
                         value.subscription = Subscription::Pending;
                         value.ambiguous |= value.accepted_request;
                         value.accepted_request = true;
@@ -195,7 +198,7 @@ void CtpSession::Pump(std::int64_t now_ms) {
         std::vector<char*> ids;
         for (auto& id : subscriptions) ids.push_back(id.data());
         const int result = api_.SubscribeMarketData(ids.data(), static_cast<int>(ids.size()));
-        Log("event=subscription_request count=", ids.size(), " result=", result);
+        Log("event=subscription_request connection=", connection, " count=", ids.size(), " retries=", retries, " result=", result);
         if (result != 0) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (status_.connected && status_.logged_in && status_.connections == connection) {
@@ -203,7 +206,11 @@ void CtpSession::Pump(std::int64_t now_ms) {
                     auto& value = status_.instruments.at(id);
                     if (value.subscription == Subscription::Pending) {
                         if (!value.ambiguous) value.accepted_request = false;
+                        const bool changed_error = value.error_id != result;
                         Retry(value, result, now_ms);
+                        if (changed_error || !value.retry_ms)
+                            Log("event=subscription_submit_failed instrument=", id, " error_id=", result,
+                                " attempt=", value.attempts, " retry_scheduled=", value.retry_ms != 0);
                     }
                 }
                 next_subscription_ms_ = now_ms + config_.retry_interval_seconds * 1000;

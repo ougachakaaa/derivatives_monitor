@@ -11,6 +11,10 @@ namespace collector {
 enum class ProcessState { Starting, Running, Stopped, Failed };
 const char* ProcessStateName(ProcessState state);
 
+struct RuntimeWriteTiming {
+    std::int64_t open_schema_us = 0, begin_us = 0, prepare_us = 0, rows_us = 0, commit_us = 0;
+};
+
 // Owned by the main loop, and used only while DailyBarStore holds the directory writer lock.
 class RuntimeStatusStore {
 public:
@@ -18,7 +22,8 @@ public:
         : path_(directory / "collector-runtime.sqlite") {}
     bool StartRun(const DailyBarStore& market);
     std::optional<std::int64_t> Publish(const RuntimeSnapshot& snapshot, const DailyBarStore& market,
-                                        ProcessState state, std::int64_t observed_us = NowUs());
+                                        ProcessState state, std::int64_t observed_us = NowUs(),
+                                        RuntimeWriteTiming* timing = nullptr);
     std::int64_t CurrentIntervalStartUs() const { return current_interval_start_us_; }
 private:
     struct HistoryRow {
