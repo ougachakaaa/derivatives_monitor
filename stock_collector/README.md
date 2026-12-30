@@ -13,3 +13,10 @@
 ```
 
 替换 `YYYYMMDD` 为交易日。导出是本地 CSV，包含批次和逐标的证据，错误批次也可见。休市、缺少 Key、授权错误、限频和陈旧数据可在 `status` 中区分。
+
+在宿主机运行股票采集或其测试时，先在项目使用的 Python 环境安装 SDK 依赖。正式 Docker 镜像在构建时安装，宿主只读取证和 CSV 导出无需安装 SDK。
+
+```bash
+python3 -m pip install -r stock_collector/requirements.txt
+python3 -m unittest discover -s stock_collector/tests
+```

@@ -20,6 +20,7 @@ from data_provider.market_calendar import INDEX_PRODUCTS, sessions
 from data_provider.runtime_status import CURRENT_COUNTERS
 from data_provider.storage import Store
 from scripts import collection_status as status
+from scripts.live_continuity import STOCK_TIMEOUT, ctp_timeline, overlap, stock_timeline
 from stock_collector.__main__ import config as read_stock_config
 from stock_collector.calendar import session_state
 from stock_collector.store import export_rows, read_only
@@ -51,15 +52,18 @@ def watermarks(directory, day):
         result["ctp"] = None
     path = directory / "stock-data" / (day + ".sqlite")
     if path.is_file():
-        with read_only(path) as db:
-            db.execute("BEGIN")
-            result["stock"] = tuple(db.execute("SELECT COUNT(*),MAX(id) FROM quotes").fetchone())
-            count, last_id, commit, completed = db.execute("""
-                SELECT COUNT(*),MAX(id),MAX(committed_ms),
-                       MAX(CASE WHEN committed_ms IS NOT NULL THEN id END) FROM batches
-                """).fetchone()
-            result["batches"] = (count, last_id, commit)
-            result["stock_completed_batch_id"] = completed or 0
+        try:
+            with read_only(path) as db:
+                db.execute("BEGIN")
+                quotes = tuple(db.execute("SELECT COUNT(*),MAX(id) FROM quotes").fetchone())
+                count, last_id, commit, completed = db.execute("""
+                    SELECT COUNT(*),MAX(id),MAX(committed_ms),
+                           MAX(CASE WHEN committed_ms IS NOT NULL THEN id END) FROM batches
+                    """).fetchone()
+                result.update(stock=quotes, batches=(count, last_id, commit),
+                              stock_completed_batch_id=completed or 0)
+        except (OSError, sqlite3.Error, ValueError):
+            result["stock_watermark_unavailable"] = True
     return result
 
 
@@ -124,11 +128,13 @@ def sample(directory, day, cid):
         config = {"enabled": enabled, "symbols": symbols, "interval_seconds": interval // 1000}
     except (OSError, ValueError):
         config = None
+    mark_started_us = time.time_ns() // 1000
     marks = watermarks(directory, day)
     # A missing requested-day file is a known zero only while the file still does not exist.
     if marks["ctp"] is None and not (store.directory / f"{day}.sqlite").exists():
         marks["ctp"] = EMPTY_WATERMARK
-    return {"observed_us": time.time_ns() // 1000, "container": container,
+    return {"observed_us": time.time_ns() // 1000, "watermark_started_us": mark_started_us,
+            "container": container,
             "processes": processes, "watermarks": marks, "ctp": ctp, "stock": stock, "stock_config": config}
 
 
@@ -236,20 +242,23 @@ def interval_evidence(directory, day, a, b, event_window, ctp_stable):
     ctp_lower, ctp_upper = left.get("ctp"), right.get("ctp")
     if ctp_lower is not None and ctp_upper is not None:
         storage, products = status.market_evidence(
-            Store(directory / "data"), day, a["observed_us"], until=b["observed_us"],
-            lower_id=ctp_lower[1] or 0, upper_id=ctp_upper[1] or 0, event_window=event_window)
+            Store(directory / "data"), day, a.get("watermark_started_us", a["observed_us"]),
+            until=b["observed_us"], lower_id=ctp_lower[1] or 0, upper_id=ctp_upper[1] or 0,
+            event_window=event_window, timeline=True)
         result["ctp_bars"] = {"storage": storage, "products": products,
                               "before": ctp_lower, "after": ctp_upper}
     stock_request_lower = left.get("batches", EMPTY_WATERMARK)[1] or 0
     stock_lower = left.get("stock_completed_batch_id", 0)
     stock_upper = right.get("batches", EMPTY_WATERMARK)[1] or 0
     result["stock"] = status.stock_evidence(
-        directory / "stock-data", day, a["observed_us"], until=b["observed_us"],
+        directory / "stock-data", day, a.get("watermark_started_us", a["observed_us"]), until=b["observed_us"],
         lower_batch=stock_lower, upper_batch=stock_upper, lower_request_batch=stock_request_lower,
         upper_completed_batch=right.get("stock_completed_batch_id", 0),
         lower_quote=left.get("stock", (0, 0))[1] or 0,
-        upper_quote=right.get("stock", (0, 0))[1] or 0, current=b["stock"])
+        upper_quote=right.get("stock", (0, 0))[1] or 0, current=b["stock"], timeline=True)
     result["stock"]["quote_rows_delta"] = right.get("stock", (0,))[0] - left.get("stock", (0,))[0]
+    result["stock"]["watermarks_available"] = not any(
+        marks.get("stock_watermark_unavailable") for marks in (left, right))
     result["stock"]["sample_run_changed"] = a["stock"].get("run_id") != b["stock"].get("run_id")
     result["stock"]["sample_symbols_changed"] = set(a["stock"].get("symbols") or ()) != set(
         b["stock"].get("symbols") or ())
@@ -273,30 +282,36 @@ def bars_sufficient(window, run):
             and all(bars["products"][product].get("bar_count", 0) > 0 for product in INDEX_PRODUCTS))
 
 
-def stock_continuous(windows, samples):
-    if len(windows) < 2:
-        return False
-    symbols = samples[0]["stock"]["symbols"]
-    previous_sources = {}
-    for window in windows:
-        evidence = window["stock"]
-        rows = evidence["symbols"]
-        if (evidence["status"] != "read" or evidence["cross_run"] or evidence["cross_symbols"]
-                or window["stock_csv"]["status"] != "matched" or set(rows) != set(symbols)
-                or sum(row["new_rows"] for row in rows.values()) != evidence.get("quote_rows_delta", 0)):
-            return False
-        for symbol, row in rows.items():
-            first, last = row["first_valid_source_ms"], row["last_valid_source_ms"]
-            new_source = row["last_new_valid_source_ms"]
-            if not new_source or not first or not last or first >= last:
-                return False
-            if new_source <= previous_sources.get(symbol, 0):
-                return False
-            previous_sources[symbol] = last
-    return True
+def stock_storage_matches(window, symbols):
+    evidence = window["stock"]
+    rows = evidence["symbols"]
+    return (evidence["status"] == "read" and evidence["watermarks_available"]
+            and not evidence["cross_run"] and not evidence["cross_symbols"]
+            and window["stock_csv"]["status"] == "matched" and set(rows) == set(symbols)
+            and sum(row["new_rows"] for row in rows.values()) == evidence["quote_rows_delta"])
 
 
-def summarize(directory, day, samples, event_window, project_events):
+def closing_stock_evidence(directory, day, last, tail):
+    marks = last["watermarks"]
+    lower = marks.get("stock_completed_batch_id", 0)
+    upper = marks.get("batches", EMPTY_WATERMARK)[1] or 0
+    if tail is None or lower >= upper:
+        return None
+    # A later reservation must never enter the closed window's request cohort.
+    cutoff = last["observed_us"] + STOCK_TIMEOUT
+    evidence = status.stock_evidence(
+        directory / "stock-data", day, 0, until=cutoff, lower_batch=lower, upper_batch=upper,
+        upper_completed_batch=tail["watermarks"].get("stock_completed_batch_id", 0),
+        lower_quote=marks.get("stock", (0, 0))[1] or 0,
+        upper_quote=tail["watermarks"].get("stock", (0, 0))[1] or 0, current=tail["stock"], timeline=True)
+    completed = [batch["id"] for batch in evidence.get("timeline", [])
+                 if batch["outcome"] not in ("reserved", "interrupted")]
+    evidence["csv"] = (reconcile_stock(directory, day, lower_batch=lower, upper_batch=max(completed))
+                       if completed else {"status": "no_completed_batch"})
+    return evidence
+
+
+def summarize(directory, day, samples, event_window, project_events, *, stock_tail=None):
     pairs = list(zip(samples, samples[1:]))
     stable_ctp = stable(samples, "collector") and all(ctp_delta(a, b) is not None for a, b in pairs)
     stable_stock = stable(samples, "stock")
@@ -306,24 +321,61 @@ def summarize(directory, day, samples, event_window, project_events):
     subscribed = all(row["ctp"]["subscription_state"] == "complete" for row in samples)
     callbacks = stable_ctp and all(
         all(group["accepted"] > 0 for group in window["ctp_delta"]["products"].values()) for window in windows)
-    bars = stable_ctp and all(bars_sufficient(window, samples[0]["ctp"]["run_id"]) for window in windows)
     start, end = samples[0]["observed_us"], samples[-1]["observed_us"]
     elapsed = end - start
     in_session = event_window is not None and event_window[0] <= start < end < event_window[1]
     scope_ok = project_events == [] and in_session and elapsed >= 600_000_000
-    uninterrupted = stable_ctp and all(not window["ctp_delta"]["counters"]["disconnections"]
-                                       for window in windows)
-    ctp_live = scope_ok and connected and subscribed and callbacks and bars and uninterrupted
-    stock_live = (scope_ok and stable_stock and all(
-        row["stock"].get("credentials_configured") is True for row in samples)
-        and stock_continuous(windows, samples))
+    uninterrupted = stable_ctp and all(
+        not any(window["ctp_delta"]["counters"][key] for key in ("connections", "disconnections"))
+        for window in windows)
     increments = {key: sum(window["ctp_delta"]["counters"][key] for window in windows)
                   for key in sorted(CURRENT_COUNTERS)} if stable_ctp else {}
+    ctp_rows = [row for window in windows
+                for row in window.get("ctp_bars", {}).get("storage", {}).pop("timeline", [])]
+    ctp_result, ctp_availability = ctp_timeline(ctp_rows, samples, event_window, increments)
+    if not (stable_ctp and all(bars_sufficient(window, samples[0]["ctp"]["run_id"]) for window in windows)):
+        ctp_result["failure_reasons"].append("market_storage_or_identity")
+    bars = not ctp_result["failure_reasons"]
+    ctp_live = scope_ok and connected and subscribed and callbacks and bars and uninterrupted
+    ctp_result["failure_reasons"].extend(reason for passed, reason in (
+        (scope_ok, "window_or_container_lifecycle"), (connected, "connection_or_login"),
+        (subscribed, "subscription_incomplete"), (callbacks, "missing_product_callbacks"),
+        (uninterrupted, "connection_changed")) if not passed)
+
+    tail = closing_stock_evidence(directory, day, samples[-1], stock_tail)
+    batches = {}
+    for evidence in [*(window["stock"] for window in windows), tail or {}]:
+        for batch in evidence.pop("timeline", []):
+            batch_id = batch["id"]
+            batch["reserved"] |= batches.get(batch_id, {}).get("reserved", False)
+            batch["reserved"] &= start <= batch["requested_ms"] * 1000 <= end
+            batches[batch_id] = batch
+    closing = (stock_tail or samples[-1])["stock"]
+    stock_result, stock_availability = stock_timeline(
+        [batches[batch_id] for batch_id in sorted(batches)], samples, closing)
+    stock_checks = (
+        (scope_ok, "window_or_container_lifecycle"),
+        (stable_stock and (stock_tail is None or
+                          identity(stock_tail, "stock") == identity(samples[-1], "stock")), "stock_identity"),
+        (all(row["stock"].get("credentials_configured") is True for row in samples), "credentials_missing"),
+        (all(stock_storage_matches(window, samples[0]["stock"].get("symbols") or [])
+             for window in windows), "stock_storage_or_csv"),
+        (tail is None or (tail["status"] == "read" and not tail["cross_run"] and not tail["cross_symbols"]
+                          and not stock_tail["watermarks"].get("stock_watermark_unavailable")
+                          and tail["csv"]["status"] in ("matched", "no_completed_batch")), "tail_storage_or_csv"),
+    )
+    stock_result["failure_reasons"].extend(reason for passed, reason in stock_checks if not passed)
+    stock_live = not stock_result["failure_reasons"]
+    joint = overlap(ctp_availability, stock_availability, samples)
+    joint["failure_reasons"].extend(reason for passed, reason in
+                                    ((ctp_live, "ctp_continuity"), (stock_live, "stock_continuity")) if not passed)
     return {"stable_ctp_identity": stable_ctp, "stable_stock_identity": stable_stock, "ctp_increment": increments,
             "ctp_connected_and_logged_in": connected, "ctp_subscription_complete": subscribed,
             "ctp_callbacks_continuous": callbacks, "ctp_bar_commits_continuous": bars,
             "ctp_connection_uninterrupted": uninterrupted, "ctp_evidence_sufficient": ctp_live,
-            "stock_evidence_sufficient": stock_live, "dual_source_continuity_verified": ctp_live and stock_live,
+            "stock_evidence_sufficient": stock_live, "dual_source_continuity_verified": not joint["failure_reasons"],
+            "ctp_continuity": ctp_result, "stock_continuity": stock_result, "stock_tail": tail,
+            "dual_source_overlap": joint,
             "elapsed_us": elapsed, "continuous_session": in_session, "project_lifecycle_events": project_events,
             "windows": windows}
 
@@ -419,6 +471,7 @@ def resource_summary(rows):
     logs = [row["log_bytes"] for row in rows[1:]]
     return {"cpu_percent": aggregate([row["cpu_percent"] for row in rows]),
             "memory_bytes": aggregate([row["memory_bytes"] for row in rows]),
+            "sqlite_bytes": aggregate(sizes),
             "sqlite_growth_bytes": aggregate([b - a for a, b in zip(sizes, sizes[1:])]),
             "sqlite_net_growth_bytes": sizes[-1] - sizes[0],
             "log_output_growth_bytes": aggregate(logs), "log_output_total_bytes": sum(logs),
@@ -442,6 +495,7 @@ def main():
     if service != "monitor" or project_inventory(project) != [cid]:
         parser.error("expected one running monitor container in the deployment project")
     samples, metrics = [], []
+    stock_tail = None
     with watch_project(project, time.time_ns() // 1000) as events:
         start = time.monotonic()
         offsets = sorted(set(range(0, options.seconds + 1, 30)) | {options.seconds // 2})
@@ -458,9 +512,15 @@ def main():
                 metric = resources(options.directory, options.day, cid, metrics[-1]["time_us"] if metrics else None)
                 metrics.append(metric)
                 print(json.dumps({"resources": metric}), flush=True)
-    if any(row["project_containers"] != [cid] for row in samples):
+        marks = samples[-1]["watermarks"]
+        if (marks.get("batches", EMPTY_WATERMARK)[1] or 0) > marks.get("stock_completed_batch_id", 0):
+            time.sleep(max(0, (samples[-1]["observed_us"] + STOCK_TIMEOUT - time.time_ns() // 1000) / 1_000_000))
+            stock_tail = sample(options.directory, options.day, cid)
+            stock_tail["project_containers"] = project_inventory(project)
+            print(json.dumps({"stock_tail_sample": stock_tail}, ensure_ascii=False), flush=True)
+    if any(row["project_containers"] != [cid] for row in [*samples, *([stock_tail] if stock_tail else [])]):
         events.append({"action": "project_inventory_mismatch"})
-    result = summarize(options.directory, options.day, samples, window, events)
+    result = summarize(options.directory, options.day, samples, window, events, stock_tail=stock_tail)
     result.update(resource_summary=resource_summary(metrics))
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["dual_source_continuity_verified"] else 3

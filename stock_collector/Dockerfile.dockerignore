@@ -6,4 +6,5 @@ stock_collector/**
 !stock_collector/__main__.py
 !stock_collector/calendar.py
 !stock_collector/client.py
+!stock_collector/requirements.txt
 !stock_collector/store.py

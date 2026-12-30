@@ -2,7 +2,7 @@
 
 ## 授权、配置与时段
 
-股票服务属于独立故障域。它只使用注册免费套餐的 `POST /v1/quotes`，通过 `x-api-key` 鉴权，以 `symbols` 批量请求。服务读取最多五只沪深 A 股的固定名单，默认间隔为 60 秒。间隔支持 7 至 7200 整秒。账户共享频率预算，同一账户的其他程序也须计入；本服务通过单写锁及预先持久化的预约约束每滚动 60 秒最多十次，超时和结果不确定的请求也占用预算。HTTP 超时为 8 秒，暂时故障等待正常轮询，429 遵循 `Retry-After` 或默认冷却 60 秒，401/403 停止请求直至重启。Key 在容器内只从只读配置目录读取。缺失、无效本地配置或禁用状态仍提供状态心跳，且不发请求。
+股票服务属于独立故障域。它使用 TickFlow 官方 Python SDK 的注册 REST 快照入口。最多五只沪深 A 股固定名单通过 `GET /v1/quotes` 的 `symbols` 参数成批请求，以 `x-api-key` 鉴权，默认间隔为 60 秒。间隔支持 7 至 7200 整秒。账户共享频率预算，同一账户的其他程序也须计入；本服务通过单写锁及预先持久化的预约约束每滚动 60 秒最多十次，超时和结果不确定的请求也占用预算。HTTP 超时为 8 秒，SDK 自动重试禁用，暂时故障等待正常轮询。429 遵循 `Retry-After` 或默认冷却 60 秒，401/403 停止请求直至重启。Key 在容器内只从只读配置目录读取。缺失、无效本地配置或禁用状态仍提供状态心跳，且不发请求。
 
 时区为 Asia/Shanghai。经审核的 2026、2027 年历只在正常交易日的 09:30–11:30 和 13:00–14:57 连续竞价区间查询，起点包含、终点排除。午休单独标记，跳过集合竞价和盘后交易，未覆盖年份保持 `calendar_unknown`。节假日表依据[沪市 2026](https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20251222_10802510.shtml)、[沪市 2027](https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/announcement/general/c/c_20261223_10841920.shtml)、[深市 2026](https://investor.szse.cn/disclosure/notice/general/t20251222_618087.html)、[深市 2027](https://www.szse.cn/English/services/trading/calendar/)；时段规则依据[沪市](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml)和[深市](https://docs.static.szse.cn/www/lawrules/rule/trade/current/W020260424690713155663.pdf#page=7)交易所公告。
 

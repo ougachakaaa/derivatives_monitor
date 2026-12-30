@@ -1,16 +1,9 @@
-"""TickFlow's registered REST quote endpoint. Errors expose fixed codes only."""
-import http.client
-import json
-import urllib.error
-import urllib.request
+"""Registered TickFlow REST snapshots through the provider's official SDK."""
 
-ENDPOINT = "https://api.tickflow.org/v1/quotes"
+API_BASE = "https://api.tickflow.org"
+ENDPOINT = API_BASE + "/v1/quotes"
 RESPONSE_LIMIT = 256 * 1024
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+HTTP_TIMEOUT = 8
 
 
 class QuotesError(Exception):
@@ -20,43 +13,77 @@ class QuotesError(Exception):
         self.retry_after = retry_after
 
 
+def inspect_response(response, client):
+    code = response.status_code
+    client.status = code
+    if code == 429:
+        raise QuotesError("rate_limited", code, response.headers.get("Retry-After"))
+    if code in (401, 403):
+        raise QuotesError("invalid_credentials" if code == 401 else "permission_denied", code)
+    if not 200 <= code < 300:
+        raise QuotesError("http_error", code)
+    length = response.headers.get("Content-Length", "")
+    if (response.headers.get("Content-Encoding", "identity").lower() != "identity"
+            or (length.isascii() and length.isdecimal() and int(length) > RESPONSE_LIMIT)):
+        raise QuotesError("invalid_response", code)
+
+    class BoundedStream(client.httpx.SyncByteStream):
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __iter__(self):
+            size = 0
+            for chunk in self.stream:
+                size += len(chunk)
+                if size > RESPONSE_LIMIT:
+                    raise QuotesError("invalid_response", code)
+                yield chunk
+
+        def close(self):
+            self.stream.close()
+
+    response.stream = BoundedStream(response.stream)
+
+
 class TickFlow:
-    def __init__(self, key, opener=None):
-        self.key = key
-        self.opener = opener if opener is not None else urllib.request.build_opener(NoRedirect())
+    def __init__(self, key, *, transport=None, base_url=API_BASE):
+        # Read-only host commands and unconfigured processes do not need the SDK.
+        import httpx
+        import tickflow
+
+        self.httpx = httpx
+        self.sdk = tickflow.TickFlow(
+            api_key=key, base_url=base_url, timeout=HTTP_TIMEOUT, max_retries=0,
+            default_headers={"Accept-Encoding": "identity"},
+        )
+        self.network_errors = (tickflow.ConnectionError, tickflow.APIError, httpx.HTTPError, OSError)
+        self.timeout_errors = (tickflow.TimeoutError, httpx.TimeoutException)
+        self.status = None
+        # The pinned SDK has no public HTTPX hook injection. Observe the actual
+        # status and Retry-After before SDK decoding, without logging its payload.
+        wire = self.sdk._client._client
+        if transport is not None:
+            wire.close()
+            wire = httpx.Client(timeout=HTTP_TIMEOUT, transport=transport, follow_redirects=False)
+            self.sdk._client._client = wire
+        wire.event_hooks["response"].append(self.capture_response)
+
+    def capture_response(self, response):
+        inspect_response(response, self)
 
     def quotes(self, symbols):
-        request = urllib.request.Request(
-            ENDPOINT, method="POST",
-            data=json.dumps({"symbols": symbols}).encode(),
-            headers={"x-api-key": self.key, "Content-Type": "application/json", "Accept": "application/json"},
-        )
+        self.status = None
         try:
-            with self.opener.open(request, timeout=8) as response:
-                status = response.status
-                body = response.read(RESPONSE_LIMIT + 1)
-        except urllib.error.HTTPError as error:
-            try:
-                code = error.code
-                if code == 429:
-                    raise QuotesError("rate_limited", code, error.headers.get("Retry-After"))
-                if code in (401, 403):
-                    raise QuotesError("invalid_credentials" if code == 401 else "permission_denied", code)
-                raise QuotesError("http_error", code)
-            finally:
-                error.close()
-        except TimeoutError:
+            rows = self.sdk.quotes.get(symbols=symbols)
+        except self.timeout_errors:
             raise QuotesError("timeout") from None
-        except urllib.error.URLError as error:
-            raise QuotesError("timeout" if isinstance(error.reason, TimeoutError) else "network_error") from None
-        except (OSError, http.client.HTTPException):
+        except self.network_errors:
             raise QuotesError("network_error") from None
-        try:
-            if len(body) > RESPONSE_LIMIT:
-                raise ValueError
-            rows = json.loads(body)["data"]
-            if not isinstance(rows, list):
-                raise ValueError
-            return status, rows
-        except (ValueError, TypeError, KeyError):
-            raise QuotesError("invalid_response", status) from None
+        except (KeyError, ValueError, TypeError):
+            raise QuotesError("invalid_response", self.status) from None
+        if not isinstance(rows, list):
+            raise QuotesError("invalid_response", self.status)
+        return self.status, rows
+
+    def close(self):
+        self.sdk.close()

@@ -6,9 +6,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-import urllib.error
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
+
+import httpx
 
 from scripts.collection_status import stock_evidence, stock_status
 from stock_collector import __main__ as app
@@ -38,18 +39,20 @@ class TestClock:
         self.now = next(self.timestamps, None)
 
 
-class TransportDouble:
+class TransportDouble(httpx.MockTransport):
     def __init__(self, response):
         self.response = response
+        self.calls = 0
+        super().__init__(self.respond)
 
-    def open(self, request, timeout):
+    def respond(self, request):
         self.request = request
-        self.timeout = timeout
+        self.calls += 1
         if isinstance(self.response, Exception):
             raise self.response
-        response = io.BytesIO(self.response)
-        response.status = 200
-        return response
+        if isinstance(self.response, httpx.Response):
+            return self.response
+        return httpx.Response(200, content=self.response)
 
 
 class StockTest(unittest.TestCase):
@@ -65,7 +68,7 @@ class StockTest(unittest.TestCase):
 
     def run_batch(self, store, now, rows):
         transport = TransportDouble(json.dumps({"data": rows}).encode())
-        batch = collect_one(store, TickFlow("TEST-DOUBLE", transport), "test-double", SYMBOLS,
+        batch = collect_one(store, TickFlow("TEST-DOUBLE", transport=transport), "test-double", SYMBOLS,
                             now, 60_000, lambda: now + 10)
         return batch["outcome"] if batch else None
 
@@ -83,7 +86,7 @@ class StockTest(unittest.TestCase):
             response = json.dumps({"data": response}).encode()
         transport = TransportDouble(response)
         clock = TestClock(timestamps)
-        with patch.object(app, "TickFlow", return_value=TickFlow("TEST-DOUBLE", transport)):
+        with patch.object(app, "TickFlow", return_value=TickFlow("TEST-DOUBLE", transport=transport)):
             app.run_locked(self.directory, self.directory, clock, clock)
         state = json.loads((self.directory / "status.json").read_text())
         return state, hasattr(transport, "request")
@@ -193,8 +196,7 @@ class StockTest(unittest.TestCase):
                 self.assertIn(quality, state["latest_batch"]["observations"][SYMBOLS[0]]["quality"])
 
     def test_http_date_retry_after_survives_restart(self):
-        response = urllib.error.HTTPError(
-            ENDPOINT, 429, "TEST DOUBLE", {"Retry-After": "Wed, 30 Dec 2026 02:05:00 GMT"}, None)
+        response = httpx.Response(429, headers={"Retry-After": "Wed, 30 Dec 2026 02:05:00 GMT"})
         state, _ = self.run_process([NOW], response)
         self.assertEqual(state["retry_until_ms"], NOW + 300_000)
         state, called = self.run_process([NOW + 299_999], [], symbols=SYMBOLS)
@@ -212,7 +214,7 @@ class StockTest(unittest.TestCase):
         self.assertEqual(state["latest_batch"]["outcome"], "invalid_response")
         self.assertFalse(state["source_available"])
         self.assertFalse(state["source_fresh"])
-        response = urllib.error.HTTPError(ENDPOINT, 401, "TEST DOUBLE", {}, None)
+        response = httpx.Response(401)
         state, _ = self.run_process([NOW + 60_000, NOW + 120_000], response)
         self.assertEqual((state["status"], state["run"]["attempted"]), ("invalid_credentials", 1))
         self.assertIs(state["source_available"], False)
@@ -230,7 +232,7 @@ class StockTest(unittest.TestCase):
         self.assertEqual(status_for(self.day)["snapshots_written"], 1)
 
     def test_cooldown_survives_restarts_and_next_open(self):
-        response = urllib.error.HTTPError(ENDPOINT, 429, "TEST DOUBLE", {"Retry-After": "90000"}, None)
+        response = httpx.Response(429, headers={"Retry-After": "90000"})
         state, _ = self.run_process([NOW], response)
         self.assertEqual(state["status"], "rate_limited")
         state, called = self.run_process([NOW + 1000], [], symbols=SYMBOLS)
@@ -261,21 +263,28 @@ class StockTest(unittest.TestCase):
 
     def test_documented_rest_request_and_errors(self):
         transport = TransportDouble(b'{"data":[]}')
-        self.assertEqual(TickFlow("TEST-DOUBLE", transport).quotes(SYMBOLS), (200, []))
-        self.assertEqual(transport.request.full_url, ENDPOINT)
-        self.assertEqual(transport.request.method, "POST")
-        self.assertEqual(transport.request.get_header("X-api-key"), "TEST-DOUBLE")
-        self.assertEqual(json.loads(transport.request.data), {"symbols": SYMBOLS})
-        self.assertEqual(transport.timeout, 8)
+        self.assertEqual(TickFlow("TEST-DOUBLE", transport=transport).quotes(SYMBOLS), (200, []))
+        self.assertEqual(str(transport.request.url.copy_with(query=None)), ENDPOINT)
+        self.assertEqual(transport.request.method, "GET")
+        self.assertEqual(transport.request.headers["x-api-key"], "TEST-DOUBLE")
+        self.assertEqual(transport.request.url.params["symbols"], ",".join(SYMBOLS))
+        self.assertTrue(transport.request.headers["user-agent"].startswith("tickflow-python-sdk/"))
+        self.assertEqual(transport.request.extensions["timeout"]["read"], 8)
         for response, kind in (
-            (urllib.error.HTTPError(ENDPOINT, 429, "secret body", {"Retry-After": "120"}, None), "rate_limited"),
-            (urllib.error.HTTPError(ENDPOINT, 401, "secret body", {}, None), "invalid_credentials"),
-            (urllib.error.HTTPError(ENDPOINT, 403, "secret body", {}, None), "permission_denied"),
-            (TimeoutError(), "timeout"), (urllib.error.URLError(TimeoutError()), "timeout"),
+            (httpx.Response(429, headers={"Retry-After": "120"}), "rate_limited"),
+            (httpx.Response(401), "invalid_credentials"),
+            (httpx.Response(403, json={"error_code": 1010, "detail": "TEST DOUBLE secret"}), "permission_denied"),
+            (httpx.Response(302, headers={"Location": "https://example.invalid/"}), "http_error"),
+            (httpx.Response(500), "http_error"),
+            (httpx.ReadTimeout("TEST DOUBLE secret"), "timeout"),
+            (httpx.ConnectError("TEST DOUBLE secret"), "network_error"),
             (b'{"error":"secret"}', "invalid_response"),
+            (b" " * (256 * 1024 + 1), "invalid_response"),
         ):
+            failure = TransportDouble(response)
             with self.subTest(kind=kind), self.assertRaisesRegex(QuotesError, f"^{kind}$"):
-                TickFlow("TEST-DOUBLE", TransportDouble(response)).quotes(SYMBOLS)
+                TickFlow("TEST-DOUBLE", transport=failure).quotes(SYMBOLS)
+            self.assertEqual(failure.calls, 1)
 
     def test_dedup_revision_and_missing_symbols_across_restart(self):
         store = DayStore(self.day)
@@ -316,8 +325,8 @@ class StockTest(unittest.TestCase):
 
     def test_quota_and_cooldown_persist_with_failures(self):
         store = DayStore(self.day)
-        client = TickFlow("TEST-DOUBLE", TransportDouble(
-            urllib.error.HTTPError(ENDPOINT, 429, "test", {"Retry-After": "90"}, None)
+        client = TickFlow("TEST-DOUBLE", transport=TransportDouble(
+            httpx.Response(429, headers={"Retry-After": "90"})
         ))
         self.assertEqual(collect_one(store, client, "test-double", SYMBOLS, NOW, 7000, lambda: NOW)["outcome"],
                          "rate_limited")

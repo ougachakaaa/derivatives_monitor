@@ -137,7 +137,8 @@ def percentile(sorted_values, percentage):
     return sorted_values[(len(sorted_values) - 1) * percentage // 100] if sorted_values else None
 
 
-def market_evidence(store, day, since, *, until=None, lower_id=0, upper_id=None, event_window=None):
+def market_evidence(store, day, since, *, until=None, lower_id=0, upper_id=None,
+                    event_window=None, timeline=False):
     products = {product: {} for product in INDEX_PRODUCTS}
     db_file = store.directory / (day + ".sqlite")
     storage = {"db_bytes": size(db_file), "wal_bytes": size(db_file.with_name(db_file.name + "-wal"))}
@@ -154,15 +155,18 @@ def market_evidence(store, day, since, *, until=None, lower_id=0, upper_id=None,
             instruments = {product: set() for product in products}
             reasons = {product: Counter() for product in products}
             delays = {product: [] for product in products}
+            if timeline:
+                storage["timeline"] = []
+            event_fields = ",first_event_us,last_event_us" if timeline else ""
             for fields in db.execute(
-                """SELECT InstrumentID,callback_count,first_received_us,last_received_us,committed_us,
+                f"""SELECT InstrumentID,callback_count,first_received_us,last_received_us,committed_us,
                           is_partial,partial_reasons,close_received_us-last_event_us,
-                          run_id,bucket_start_us,bucket_end_us
+                          run_id,bucket_start_us,bucket_end_us{event_fields}
                    FROM market_bars WHERE id>? AND id<=? AND committed_us>=? AND committed_us<=?""",
                 (lower_id, upper_id if upper_id is not None else watermark[1] or 0,
                  since, until if until is not None else 2**63 - 1)
             ):
-                code, callbacks, first, last, commit, partial, why, delay, run, start, end = fields
+                code, callbacks, first, last, commit, partial, why, delay, run, start, end, *events = fields
                 storage["runs"][run] += 1
                 storage["window_rows"] += 1
                 storage["last_commit_us"] = max(storage["last_commit_us"] or 0, commit)
@@ -174,6 +178,9 @@ def market_evidence(store, day, since, *, until=None, lower_id=0, upper_id=None,
                 if not parsed or parsed[1] not in products:
                     storage["unexpected_rows"] += 1
                     continue
+                if timeline:
+                    storage["timeline"].append(
+                        (code, callbacks, first, last, commit, partial, start, end, *events))
                 product = parsed[1]
                 row = products[product]
                 row["bar_count"] = row.get("bar_count", 0) + 1
@@ -241,13 +248,14 @@ def ctp_evidence(store, day, since, runtime, listing, **window):
 
 def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_batch=None,
                    lower_request_batch=0, upper_completed_batch=None, lower_quote=0, upper_quote=None,
-                   current=None):
+                   current=None, timeline=False):
     path = directory / (day + ".sqlite")
     result = {"db_bytes": size(path), "wal_bytes": size(path.with_name(path.name + "-wal")),
               "symbols": {}, "segments": []}
     if not path.is_file():
         return dict(result, status="no_stock_day")
     segments = {}
+    batches = []
     current_scope = (current.get("run_id"), tuple(sorted(current.get("symbols") or ()))) if current else None
     try:
         with read_only(path) as db:
@@ -289,10 +297,13 @@ def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_ba
                 if any(symbol is not None and symbol not in symbols for symbol in by_symbol):
                     raise ValueError("observation outside batch list")
                 valid_batch = False
+                valid_quotes = {}
+                returned = 0
                 for symbol in symbols:
                     report = segment["symbols"].setdefault(symbol, {
                         "reserved": 0, "known_attempts": 0, "http_succeeded": 0, "responses_ok": 0,
                         "raw_observations": 0, "valid_observations": 0, "new_rows": 0, "valid_new_rows": 0,
+                        "valid_volume_observations": 0, "valid_amount_observations": 0,
                         "invalid_observations": 0, "observations": Counter(), "quality_counts": Counter(),
                         "first_valid_price": None, "last_valid_price": None, "valid_price_changes": 0,
                         "first_source_ms": None, "last_source_ms": None,
@@ -336,9 +347,15 @@ def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_ba
                         report["first_source_ms"] = min(report["first_source_ms"] or source, source)
                         report["last_source_ms"] = max(report["last_source_ms"] or source, source)
                     if not valid:
+                        returned += disposition != "missing_symbol"
                         continue
+                    returned += 1
+                    if timeline:
+                        valid_quotes[symbol] = (source, new and disposition == "new")
                     price = row["last_price"]
                     report["valid_observations"] += 1
+                    report["valid_volume_observations"] += row["volume"] is not None
+                    report["valid_amount_observations"] += row["amount"] is not None
                     report["valid_new_rows"] += new
                     if new:
                         report["last_new_valid_source_ms"] = max(report["last_new_valid_source_ms"] or 0, source)
@@ -358,6 +375,13 @@ def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_ba
                             "source_ms": source, "last_price": price, "volume": row["volume"], "amount": row["amount"],
                             "received_ms": receive, "committed_ms": commit, "quality": quality}
                 segment["valid_batches"] += valid_batch
+                if timeline:
+                    batches.append({"id": batch_id, "reserved": reserved, "outcome": outcome,
+                                    "http_status": batch["http_status"] if outcome not in
+                                    ("reserved", "interrupted") else None,
+                                    "requested_ms": batch["requested_ms"], "received_ms": batch["received_ms"],
+                                    "committed_ms": batch["committed_ms"], "returned_symbols": returned,
+                                    "valid_quotes": valid_quotes})
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError):
         return dict(result, status="unavailable")
     for segment in segments.values():
@@ -369,6 +393,8 @@ def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_ba
     result.update(status="read", segments=list(segments.values()),
                   cross_run=len({run for run, _ in segments}) > 1,
                   cross_symbols=len({symbols for _, symbols in segments}) > 1)
+    if timeline:
+        result["timeline"] = batches
     if len(segments) == 1:
         scope, single = next(iter(segments.items()))
         if current is None or (current.get("heartbeat_current") is not False and scope == current_scope):

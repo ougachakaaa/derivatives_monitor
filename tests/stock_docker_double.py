@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from threading import Thread
 import time
-from urllib.request import Request
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from stock_collector import __main__ as app
@@ -16,9 +16,10 @@ session_start = int(datetime(2026, 12, 30, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
 
 
 class Handler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert self.path == "/v1/quotes"
+    def do_GET(self):
+        request = urlsplit(self.path)
+        assert request.path == "/v1/quotes"
+        symbols = parse_qs(request.query)["symbols"][0].split(",")
         if self.headers.get("x-api-key") != "TEST-DOUBLE":
             self.send_error(401)
             return
@@ -30,7 +31,7 @@ class Handler(BaseHTTPRequestHandler):
         timestamp = int(source_time.read_text())
         body = json.dumps({"data": [{"symbol": symbol, "region": "CN", "timestamp": timestamp,
                                      "last_price": 10, "volume": 200, "amount": 2000}
-                                    for symbol in request["symbols"]]}).encode()
+                                    for symbol in symbols]}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -39,15 +40,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class LocalTickFlow(TickFlow):
     def __init__(self, key):
-        super().__init__(key)
-        real_open = self.opener.open
-
-        def local_open(request, timeout):
-            local = Request(f"http://127.0.0.1:{server.server_port}/v1/quotes",
-                            data=request.data, headers=dict(request.header_items()), method=request.method)
-            return real_open(local, timeout=timeout)
-
-        self.opener.open = local_open
+        super().__init__(key, base_url=f"http://127.0.0.1:{server.server_port}")
 
 
 if __name__ == "__main__":

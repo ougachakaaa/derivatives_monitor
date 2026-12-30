@@ -51,6 +51,10 @@ def spawn(role, command, *, env=None, inherited=(), stdout=None):
                  "PYTHONUNBUFFERED": "1", "TZ": "Asia/Shanghai", "DATA_DIR": "/data"}
     if role == "collector":
         child_env["LD_LIBRARY_PATH"] = "/opt/collector"
+    elif role == "stock":
+        # The SDK resolves its cache home on import. The quote-only role's
+        # application directory is read-only and independent of the host UID.
+        child_env["HOME"] = "/app"
     if env:
         child_env.update(env)
     return subprocess.Popen(command, env=child_env, preexec_fn=enter_role, start_new_session=True,

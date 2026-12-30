@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from data_provider.market_calendar import INDEX_PRODUCTS
 from data_provider.runtime_status import CURRENT_COUNTERS
-from scripts import collection_status as status, cutover, sample_live as live
+from scripts import collection_status as status, cutover, live_continuity, sample_live as live
 from stock_collector.store import DayStore
 
 
@@ -33,11 +33,12 @@ def snapshot(step):
                       "stock": {"pid": 11, "state": "running", "started_us": START - 500_000}},
         "ctp": {"run_id": CTP_RUN, "heartbeat_current": True, "publication_us": stamp - 100,
                 "connected": True, "logged_in": True, "subscription_state": "complete",
-                "counters": {k: 0 if k == "disconnections" else step for k in CURRENT_COUNTERS},
+                "counters": {k: 0 if k in ("connections", "disconnections") else step for k in CURRENT_COUNTERS},
                 "instruments": {code: dict(ticks_received=step, callbacks_accepted=step,
                                            bars_written=step, late_callbacks=0) for code in CODES.values()}},
         "stock": {"run_id": STOCK_RUN, "heartbeat_current": True, "heartbeat_ms": stamp // 1000 - 20,
-                  "credentials_configured": True, "interval_seconds": 60, "symbols": list(SYMBOLS)},
+                  "credentials_configured": True, "interval_seconds": 60, "symbols": list(SYMBOLS),
+                  "status": "continuous", "source_available": True, "source_fresh": True},
         "stock_config": {"enabled": True, "interval_seconds": 60, "symbols": list(SYMBOLS)},
         "watermarks": {"ctp": (step * 7, step * 7, stamp - 100)},
     }
@@ -100,33 +101,6 @@ class IdentityTest(unittest.TestCase):
             result = live.summarize(Path("/unused"), DAY, samples, (START - 1, START + 900_000_000), [])
         self.assertTrue(result["stable_ctp_identity"])
         self.assertTrue(result["ctp_callbacks_continuous"])
-        self.assertFalse(result["ctp_bar_commits_continuous"])
-        self.assertFalse(result["dual_source_continuity_verified"])
-
-    def test_positive_dual_source_controls_and_cross_run_rejection(self):
-        samples = [snapshot(i) for i in range(3)]
-        windows = []
-        for index, (first, last) in enumerate(zip(samples, samples[1:])):
-            windows.append({
-                "ctp_delta": live.ctp_delta(first, last),
-                "ctp_bars": {"before": (7 * index,), "after": (7 * (index + 1),),
-                             "storage": {"status": "read", "window_rows": 7, "runs": {CTP_RUN: 7},
-                                         "unexpected_rows": 0, "outside_session_rows": 0, "future_event_rows": 0},
-                             "products": {key: {"bar_count": 1} for key in INDEX_PRODUCTS}},
-                "stock": {"status": "read", "cross_run": False, "cross_symbols": False, "quote_rows_delta": 4,
-                          "symbols": {symbol: {"new_rows": 2, "valid_new_rows": 2,
-                                               "first_valid_source_ms": index + 1, "last_valid_source_ms": index + 2,
-                                               "last_new_valid_source_ms": index + 2}
-                                      for symbol in SYMBOLS}},
-                "stock_csv": {"status": "matched"},
-            })
-        bounds = START - 1, START + 900_000_000
-        with patch.object(live, "interval_evidence", side_effect=windows):
-            self.assertTrue(live.summarize(Path("/unused"), DAY, samples, bounds, [])["dual_source_continuity_verified"])
-        windows[0]["ctp_bars"]["storage"]["runs"] = {CTP_RUN: 6, "other": 1}
-        with patch.object(live, "interval_evidence", side_effect=windows):
-            result = live.summarize(Path("/unused"), DAY, samples, bounds, [])
-        self.assertTrue(result["stable_ctp_identity"])
         self.assertFalse(result["ctp_bar_commits_continuous"])
         self.assertFalse(result["dual_source_continuity_verified"])
 
@@ -229,19 +203,177 @@ class StockWindowTest(unittest.TestCase):
         self.batch(1, [60_000, 60_000])
         self.batch(2, [120_000, 120_000])
         self.batch(3, [180_000, 180_000])
-        early = status.stock_evidence(self.stock_dir, DAY, START, upper_batch=2)
-        late = status.stock_evidence(self.stock_dir, DAY, START, lower_batch=2)
-        for part in (early, late):
-            part["quote_rows_delta"] = sum(row["new_rows"] for row in part["symbols"].values())
-        mats = {"status": "matched"}
-        windows = [{"stock": part, "stock_csv": mats} for part in (early, late)]
-        self.assertTrue(live.stock_continuous(windows, [snapshot(0)]))
-        self.batch(4, [180_000, 180_000])
-        self.batch(5, [180_000, 180_000])
-        duplicates = status.stock_evidence(self.stock_dir, DAY, START, lower_batch=4)
-        self.assertEqual(duplicates["symbols"][SYMBOLS[0]]["valid_new_rows"], 0)
-        windows[-1] = {"stock": duplicates, "stock_csv": mats}
-        self.assertFalse(live.stock_continuous(windows, [snapshot(0)]))
+        for minute in range(4, 10):
+            self.batch(minute, [180_000, 180_000])
+        result = status.stock_evidence(self.stock_dir, DAY, START, timeline=True)
+        report, _ = live_continuity.stock_timeline(result["timeline"], [snapshot(0), snapshot(2)],
+                                                   snapshot(2)["stock"])
+        self.assertEqual(report["source_progressing_batches"], 4)
+        self.assertIn("source_progression_ratio", report["failure_reasons"])
+
+
+class DualSourceSQLiteTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="TEST-DOUBLE-dual-live-")
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+        market = self.directory / "data"
+        market.mkdir()
+        stocks = self.directory / "stock-data"
+        stocks.mkdir()
+        self.db = sqlite3.connect(market / f"{DAY}.sqlite")
+        self.addCleanup(self.db.close)
+        self.db.executescript(f"""
+            PRAGMA journal_mode=WAL;
+            PRAGMA user_version=2;
+            PRAGMA application_id=1145914161;
+            CREATE TABLE dataset(singleton INTEGER PRIMARY KEY, trading_day TEXT,
+                                 schema_version INTEGER, bar_interval_us INTEGER, close_grace_us INTEGER);
+            INSERT INTO dataset VALUES(1,'{DAY}',2,15000000,1000000);
+            CREATE TABLE runs(run_id TEXT PRIMARY KEY, source TEXT, started_us INTEGER, stopped_us INTEGER);
+            INSERT INTO runs VALUES('{CTP_RUN}','TEST DOUBLE',1,NULL);
+            CREATE TABLE market_bars(id INTEGER PRIMARY KEY, run_id TEXT, InstrumentID TEXT,
+                bucket_start_us INTEGER, bucket_end_us INTEGER, callback_count INTEGER,
+                first_event_us INTEGER, last_event_us INTEGER, first_received_us INTEGER, last_received_us INTEGER,
+                close_received_us INTEGER, committed_us INTEGER, is_partial INTEGER, partial_reasons TEXT);
+        """)
+        self.store = DayStore(stocks / f"{DAY}.sqlite")
+        self.addCleanup(self.store.close)
+        self.samples = [snapshot(i) for i in range(3)]
+        self.stock_ms = START // 1000
+        for row in self.samples:
+            row["ctp"]["instruments"]["HO2702-P-2450"] = dict(ticks_received=0, callbacks_accepted=0,
+                                                               bars_written=0, late_callbacks=0)
+
+    def build(self, *, buckets=range(39), outcomes=None, stock_offset_ms=1_000, other_run=False):
+        for index in buckets:
+            bucket = START + index * 15_000_000
+            close = bucket + 15_000_000
+            for code in CODES.values():
+                self.db.execute("""INSERT INTO market_bars VALUES(NULL, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, '[]')""",
+                                ("e" * 32 if other_run and index == 0 else CTP_RUN, code, bucket, close,
+                                 close - 2_000_000, close - 2_000_000, close - 1_500_000,
+                                 close - 1_500_000, close - 1_500_000, close + 1_000_000))
+        self.db.commit()
+        if outcomes is None:
+            outcomes = ["ok"] * 10
+        for minute, outcome in enumerate(outcomes):
+            if outcome is None:
+                continue
+            request = self.stock_ms + minute * 60_000 + stock_offset_ms
+            batch = self.store.reserve(STOCK_RUN, SYMBOLS, request, 60_000)
+            rows = [{"symbol": symbol, "region": "CN", "timestamp": request - 1,
+                     "last_price": 10.0, "volume": minute, "amount": minute * 10.0}
+                    for symbol in SYMBOLS] if outcome == "ok" else []
+            http = {"ok": 200, "empty": 200, "timeout": None, "permission_denied": 403}[outcome]
+            self.store.finish(batch, request + 1500, lambda: request + 2000, SYMBOLS, rows, 60_000,
+                              outcome="ok" if outcome == "empty" else outcome, http_status=http)
+        for row in self.samples:
+            now = row["observed_us"]
+            count, bar_id, commit = self.db.execute(
+                "SELECT COUNT(*),MAX(id),MAX(committed_us) FROM market_bars WHERE committed_us<=?", (now,)
+            ).fetchone()
+            stock_now = now // 1000
+            reserved, reserved_id = self.store.db.execute(
+                "SELECT COUNT(*),MAX(id) FROM batches WHERE requested_ms<=?", (stock_now,)).fetchone()
+            completed, last_commit = self.store.db.execute(
+                "SELECT MAX(id),MAX(committed_ms) FROM batches WHERE committed_ms<=?", (stock_now,)).fetchone()
+            quotes, quote_id = self.store.db.execute("""
+                SELECT COUNT(DISTINCT o.quote_id), MAX(o.quote_id) FROM observations o
+                JOIN batches b ON b.id=o.batch_id WHERE b.committed_ms<=?
+                """, (stock_now,)).fetchone()
+            row["watermarks"] = {"ctp": (count, bar_id, commit), "batches": (reserved, reserved_id, last_commit),
+                                 "stock_completed_batch_id": completed or 0, "stock": (quotes, quote_id)}
+            row["ctp"]["counters"].update(callbacks_accepted=count, bars_written=count, ticks_received=count)
+            for code in CODES.values():
+                row["ctp"]["instruments"][code].update(ticks_received=count // 7,
+                                                        callbacks_accepted=count // 7, bars_written=count // 7)
+        if outcomes[-1] == "permission_denied":
+            self.samples[-1]["stock"].update(status="permission_denied", source_fresh=False,
+                                              source_available=False, latest_batch={"http_status": 403})
+
+    def summarize(self):
+        return live.summarize(self.directory, DAY, self.samples, (START - 1, START + 900_000_000), [])
+
+    def test_continuous_same_price_and_inactive_option(self):
+        self.build()
+        result = self.summarize()
+        self.assertTrue(result["dual_source_continuity_verified"], result["stock_continuity"]["failure_reasons"])
+        self.assertEqual(result["ctp_continuity"]["expected_buckets"], 39)
+        self.assertEqual(result["ctp_continuity"]["instruments"]["HO2702-P-2450"]["covered_buckets"], 0)
+        self.assertEqual(result["stock_continuity"]["source_progressing_batches"], 10)
+        self.assertEqual(result["windows"][0]["stock"]["symbols"][SYMBOLS[0]]["valid_price_changes"], 0)
+        self.assertEqual(result["stock_continuity"]["expected_requests"], 10)
+
+    def test_original_four_success_five_timeout_final_403_with_two_ctp_bars_per_product(self):
+        self.build(buckets=[1, 21], outcomes=["ok", "ok", "timeout", "timeout", "timeout",
+                                              "ok", "ok", "timeout", "timeout", "permission_denied"])
+        result = self.summarize()
+        self.assertFalse(result["ctp_evidence_sufficient"])
+        self.assertFalse(result["stock_evidence_sufficient"])
+        self.assertFalse(result["dual_source_continuity_verified"])
+        self.assertEqual(sum(part["ctp_bars"]["storage"]["window_rows"] for part in result["windows"]), 14)
+        self.assertEqual(result["stock_continuity"]["http_successes"], 4)
+        self.assertEqual(result["stock_continuity"]["confirmed_requests"], 10)
+        self.assertEqual(result["stock_continuity"]["authorization_failure_batch_ids"], [10])
+
+    def test_midwindow_stall(self):
+        self.build(buckets=[*range(15), *range(22, 39)])
+        result = self.summarize()
+        self.assertIn("market_commit_gap", result["ctp_continuity"]["failure_reasons"])
+        self.assertTrue(result["stock_evidence_sufficient"])
+
+    def test_late_403_overrides_ninety_percent(self):
+        self.build(outcomes=["ok"] * 9 + ["permission_denied"])
+        result = self.summarize()
+        self.assertTrue(result["ctp_evidence_sufficient"])
+        self.assertEqual(result["stock_continuity"]["valid_batch_ratio"], .9)
+        self.assertFalse(result["stock_evidence_sufficient"])
+
+    def test_missing_tail(self):
+        self.build(outcomes=["ok"] * 8 + [None, None])
+        result = self.summarize()
+        self.assertIn("stale_end_of_window", result["stock_continuity"]["failure_reasons"])
+
+    def test_http_success_without_quotes(self):
+        self.build(outcomes=["empty"] * 10)
+        result = self.summarize()
+        self.assertEqual(result["stock_continuity"]["http_success_rate"], 1)
+        self.assertEqual(result["stock_continuity"]["valid_batch_ratio"], 0)
+        self.assertFalse(result["stock_evidence_sufficient"])
+
+    def test_request_and_commit_straddle_midpoint(self):
+        # The fifth request is reserved before the midpoint and its commit is after it.
+        self.build(stock_offset_ms=59_000)
+        result = self.summarize()
+        self.assertEqual(result["stock_continuity"]["reserved_requests"], 10)
+        self.assertEqual(result["stock_continuity"]["confirmed_requests"], 9)
+        self.assertEqual(result["stock_continuity"]["batches"][4]["outcome"], "ok")
+        self.assertEqual(result["stock_continuity"]["batches"][4]["id"], 5)
+
+    def test_end_grace_confirms_only_existing_reservations(self):
+        self.build(stock_offset_ms=59_000)
+        terminal = deepcopy(self.samples[-1])
+        terminal["observed_us"] += 8_000_000
+        terminal["stock"]["heartbeat_ms"] += 8_000
+        terminal["watermarks"].update(stock=(20, 20), stock_completed_batch_id=10)
+        result = live.summarize(self.directory, DAY, self.samples,
+                                (START - 1, START + 900_000_000), [], stock_tail=terminal)
+        self.assertEqual(result["stock_tail"]["csv"]["status"], "matched")
+        self.assertEqual(result["stock_continuity"]["confirmed_requests"], 10)
+        self.assertEqual(result["stock_continuity"]["post_window_commit_count"], 1)
+        self.assertLessEqual(max(end for _, end in result["dual_source_overlap"]["intervals_us"]),
+                             self.samples[-1]["observed_us"])
+
+    def test_cross_run_market_rows_are_rejected(self):
+        self.build(other_run=True)
+        self.assertFalse(self.summarize()["ctp_evidence_sufficient"])
+
+    def test_disjoint_persisted_intervals(self):
+        self.build(buckets=range(12), outcomes=[None] * 5 + ["ok"] * 5)
+        result = self.summarize()["dual_source_overlap"]
+        self.assertEqual(result["overlap_us"], 0)
+        self.assertIn("segment_without_overlap", result["failure_reasons"])
 
 
 class MarketWindowTest(unittest.TestCase):

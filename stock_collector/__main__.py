@@ -256,6 +256,8 @@ def run_locked(config_dir, data_dir, stop, clock):
     finally:
         if store is not None:
             store.close()
+        if client is not None:
+            client.close()
 
 
 def main():
