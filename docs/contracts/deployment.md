@@ -7,7 +7,7 @@
 ## 数据与隔离
 
 - `COLLECTOR_DIR` 指向已存在的宿主绝对目录。继续使用原有 `config.ini`、`data/`、`flow/`、`stock-config/`、`stock-data/`，保留日库、Runtime、Universe、WAL/SHM、股票历史及请求预算。正式升级不得重建数据库或重置状态。
-- 容器使用只读根文件系统。管理器先进入各职责的独立文件系统根，再以宿主非零 UID/GID 执行。CTP 配置和股票配置分别只读挂载到各自文件系统根，既有凭据保持 0600。CTP 可写 Raw 与 flow，Universe 复用 Raw 中清单发布路径和锁，股票仅写自身数据。Query 的 Raw bind mount 为只读，Dashboard 无行情挂载。进程文件系统根内无宿主或外层容器的 procfs，管理 socket 只供外层管理入口使用。正式容器无 Docker socket、privileged 和系统管理 capability。
+- 容器使用只读根文件系统。管理器先进入各职责的独立文件系统根，再以宿主非零 UID/GID 执行。CTP 配置和股票配置分别只读挂载到各自文件系统根，既有凭据保持 0600。CTP 可写 Raw 与 flow，Universe 复用 Raw 中清单发布路径和锁，股票仅写自身数据。Query 的 Raw bind mount 为只读，Dashboard 无行情挂载。CTP 文件系统根单独挂载官方 SDK 使用的标准随机设备。进程文件系统根内无宿主或外层容器的 procfs，管理 socket 只供外层管理入口使用。正式容器无 Docker socket、privileged 和系统管理 capability。
 - 正式构建由根 `Dockerfile` 与 deny-by-default 策略拥有。开发期模块镜像仍各有明确白名单。构建和运行阶段排除凭据、Raw、配置、日志、flow、参考咨询原件与本机工具。正式 CTP 只链接仓库官方 SDK。TEST DOUBLE 由隔离测试显式挂载。
 - Query 继续在 8000 提供 API，Nginx 在 8080 提供编译后的 Dashboard 和同源 `/api/` 代理。宿主默认只绑定回环地址的 8001 与 8102。
 - Skew 审核参考包可保存在数据目录的 `references/analytics/`，由 Query 随只读 Raw 挂载消费。详见 [Query 手册](../../query/README.md)。

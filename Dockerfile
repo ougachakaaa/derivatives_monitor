@@ -122,7 +122,8 @@ RUN set -eu; for role in collector query dashboard stock universe; do \
       ln -sf /run/dm/hosts "$prefix/etc/hosts"; \
       ln -sf /run/dm/resolv.conf "$prefix/etc/resolv.conf"; \
     done; \
-    mkdir -p /run/monitor /roles/dashboard/dev; touch /roles/dashboard/dev/null; \
+    mkdir -p /run/monitor /roles/dashboard/dev /roles/collector/dev; \
+    touch /roles/dashboard/dev/null /roles/collector/dev/null /roles/collector/dev/random /roles/collector/dev/urandom; \
     sed -i -e 's@worker_processes auto;@worker_processes 1;@' \
       -e 's@error_log /dev/stderr warn;@error_log stderr warn;@' \
       -e 's@access_log /dev/stdout;@access_log syslog:server=unix:/run/dm/access.sock;@' \

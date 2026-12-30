@@ -208,12 +208,15 @@ def main():
         if revision := os.environ.get("DM_BASELINE_SHA"):
             performance = {"single": {"startup_seconds": startup, "samples": measure_window(project, work)},
                            "legacy": legacy_measure(work, env, override, revision)}
+        uid = f"{os.getuid()}:{os.getgid()}"
+        run("docker", "exec", cid, "chroot", f"--userspec={uid}", "/roles/collector",
+            "/usr/bin/python3", "-c",
+            "assert all(len(open(path, 'rb').read(1)) == 1 for path in ('/dev/urandom','/dev/random'))")
         # Exercise the credentials and database paths with the same filesystem root
         # and effective identity as each web entrypoint.
         for role in ("query", "dashboard"):
             check = ("! test -e /app/config.ini && ! test -e /stock-config/tickflow.key && "
                      "! test -e /stock-data && ! touch /data/test-write")
-            uid = f"{os.getuid()}:{os.getgid()}"
             run("docker", "exec", cid, "chroot", f"--userspec={uid}", f"/roles/{role}", "/bin/sh", "-ec", check)
         key = work / "stock-config/tickflow.key"
         key.write_text("TEST-DOUBLE\n")

@@ -134,7 +134,7 @@ def rollback(path, project, directory):
     print(f"restored {len(legacy)} legacy containers using {path}")
 
 
-def cutover(sha, folder, project, directory):
+def cutover(sha, folder, project, directory, prior_record=None):
     if not re.fullmatch(r"[a-f0-9]{40}", sha):
         raise ValueError("expected a complete Git SHA")
     now = gate_clock()
@@ -160,14 +160,31 @@ def cutover(sha, folder, project, directory):
     if target_revision != sha:
         raise ValueError("target image revision mismatch")
     command("./scripts/deploy.sh", "preflight", sha)
-    before = watermarks(directory, day)
+    daily_path = directory / "data" / f"{day}.sqlite"
+    proof = None
+    if prior_record:
+        proof = json.loads(prior_record.read_text())
+        if (proof["day"] != day or proof["project"] != project or proof["directory"] != str(directory)
+                or {row["id"] for row in proof["legacy"]} != {row["id"] for row in legacy}
+                or proof.get("ctp_history_check", {}).get("method") != "closed_verify_and_sha256"):
+            raise ValueError("prior maintenance record does not establish the same closed day")
+
+    def closing_state():
+        current = watermarks(directory, day)
+        if not current["ctp"] and proof:
+            previous_digest = proof["ctp_history_check"]["sha256"]
+            if closed_day_digest(daily_path) == previous_digest:
+                current["ctp"] = tuple(proof["before"]["ctp"])
+        return current
+
+    before = closing_state()
     if not before.get("ctp"):
         raise ValueError("CUTOVER_PENDING: missing same-day CTP watermark")
     cutoff = now.replace(hour=14, minute=57, second=0, microsecond=0).timestamp() * 1_000_000
     if not before["ctp"][2] or before["ctp"][2] < cutoff:
         raise ValueError("CUTOVER_PENDING: final Market Bar commit is not established")
     time.sleep(45)
-    if gate_clock().date() != now.date() or watermarks(directory, day) != before:
+    if gate_clock().date() != now.date() or closing_state() != before:
         raise ValueError("CUTOVER_PENDING: closing watermarks are not stable")
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
     for file in ("compose.yaml", "scripts/deploy.sh"):
@@ -187,7 +204,6 @@ def cutover(sha, folder, project, directory):
         check_locks(directory)
         if watermarks(directory, day) != before:
             raise ValueError("graceful stop changed the closing watermarks")
-        daily_path = directory / "data" / f"{day}.sqlite"
         checked = command("./scripts/deploy.sh", "verify", day)
         (folder / "closed-day-verify.json").write_text(checked + "\n")
         closed_digest = closed_day_digest(daily_path)
@@ -218,6 +234,7 @@ def main():
     parser.add_argument("action", choices=("cutover", "rollback"))
     parser.add_argument("path_or_sha")
     parser.add_argument("folder", type=Path, nargs="?")
+    parser.add_argument("prior_record", type=Path, nargs="?")
     args = parser.parse_args()
     directory = Path(os.environ["COLLECTOR_DIR"]).resolve(strict=True)
     project = os.environ.get("DM_PROJECT_NAME", "derivatives-monitor")
@@ -225,12 +242,12 @@ def main():
         parser.error("maintenance entrypoint requires the formal project")
     try:
         if args.action == "cutover" and args.folder:
-            cutover(args.path_or_sha, args.folder, project, directory)
+            cutover(args.path_or_sha, args.folder, project, directory, args.prior_record)
         elif args.action == "rollback" and not args.folder:
             gate_clock()
             rollback(Path(args.path_or_sha), project, directory)
         else:
-            parser.error("cutover SHA FOLDER or rollback RECORD")
+            parser.error("cutover SHA FOLDER [PRIOR_RECORD] or rollback RECORD")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Maintenance stopped: {error}", file=sys.stderr)
         return 1

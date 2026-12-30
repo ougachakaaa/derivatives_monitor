@@ -72,6 +72,21 @@ services:
         bind: {create_host_path: false}
       - type: bind
         source: /dev/null
+        target: /roles/collector/dev/null
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /dev/random
+        target: /roles/collector/dev/random
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /dev/urandom
+        target: /roles/collector/dev/urandom
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: /dev/null
         target: /roles/dashboard/dev/null
         bind: {create_host_path: false}
     logging:
