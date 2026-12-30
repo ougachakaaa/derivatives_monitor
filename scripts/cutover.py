@@ -14,6 +14,7 @@ import sys
 import time
 
 from data_provider.market_calendar import INDEX_PRODUCTS, ZONE, sessions
+from scripts.collection_status import ctp_runtime
 from scripts.sample_live import watermarks
 from stock_collector.calendar import session_state
 
@@ -77,6 +78,30 @@ def check_locks(directory):
                     raise
                 continue
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def ctp_session(directory):
+    runtime = ctp_runtime(directory / "data")
+    if not runtime:
+        return None
+    row = runtime[0]
+    age = time.time_ns() // 1000 - row["heartbeat_us"]
+    if 0 <= age <= 10_000_000 and row["connected"] and row["logged_in"]:
+        return {key: row[key] for key in ("run_id", "target_count", "subscribed_count",
+                                         "ticks_received", "bars_written")}
+    return None
+
+
+def confirm_ctp_session(directory, old):
+    if old is None:
+        return None
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        session = ctp_session(directory)
+        if session and session["run_id"] != old["run_id"] and session["subscribed_count"] > 0:
+            return session
+        time.sleep(1)
+    raise ValueError("new CTP Run did not log in and acknowledge subscriptions; restoring legacy stack")
 
 
 def closed_day_digest(path):
@@ -186,12 +211,14 @@ def cutover(sha, folder, project, directory, prior_record=None):
     time.sleep(45)
     if gate_clock().date() != now.date() or closing_state() != before:
         raise ValueError("CUTOVER_PENDING: closing watermarks are not stable")
+    old_ctp_session = ctp_session(directory)
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
     for file in ("compose.yaml", "scripts/deploy.sh"):
         (folder / Path(file).name).write_text(command("git", "show", f"{revision}:{file}") + "\n")
     path = folder / "rollback.json"
     record = {"project": project, "directory": str(directory), "target_sha": sha, "legacy": legacy,
-              "maintenance_checked_at": now.isoformat(), "day": day, "before": before}
+              "maintenance_checked_at": now.isoformat(), "day": day, "before": before,
+              "old_ctp_session": old_ctp_session}
     path.write_text(json.dumps(record, indent=2))
     resource_ids = [row["id"] for row in legacy]
     (folder / "legacy-stats.jsonl").write_text(command(
@@ -209,6 +236,7 @@ def cutover(sha, folder, project, directory, prior_record=None):
         closed_digest = closed_day_digest(daily_path)
         command("docker", "update", "--restart=no", *ids)
         subprocess.run(("./scripts/deploy.sh", "up", sha), cwd=ROOT, check=True, timeout=100)
+        record["new_ctp_session"] = confirm_ctp_session(directory, old_ctp_session)
         after = watermarks(directory, day)
         running = [item for item in project_objects(project) if item["State"]["Running"]]
         if after["ctp"] is None and closed_digest and closed_day_digest(daily_path) == closed_digest:

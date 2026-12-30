@@ -107,8 +107,6 @@ ENTRYPOINT ["python", "collector/scripts/universe.py"]
 CMD ["--data-dir", "/data", "--watch"]
 
 FROM python:3.12-slim-bookworm AS runtime
-ARG REVISION=local
-LABEL org.opencontainers.image.revision=$REVISION
 RUN ln -s /usr/local/bin/python /usr/bin/python3
 COPY --from=collector-runtime / /roles/collector/
 COPY --from=query-runtime / /roles/query/
@@ -129,6 +127,8 @@ RUN set -eu; for role in collector query dashboard stock universe; do \
       -e 's@access_log /dev/stdout;@access_log syslog:server=unix:/run/dm/access.sock;@' \
       -e '/resolver 127.0.0.11/d' -e 's@http://query:8000@http://127.0.0.1:8000@' \
       /roles/dashboard/etc/nginx/nginx.conf
+ARG REVISION=local
+LABEL org.opencontainers.image.revision=$REVISION
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/python3", "/opt/deployment/container_runtime.py"]
