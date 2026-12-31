@@ -192,6 +192,10 @@ systemctl --user enable --now dm-observation.timer dm-observation-report.timer
 
 在线日归档使用下文的[周末归档和回读](#周末归档和回读)入口。上述正常停机规程用于完整 Runtime 库及独立审核参考包的备份。
 
+## 宿主自动归档
+
+观察器安装器同时安装 `dm-archive.timer`。归档保存在 `~/.local/state/derivatives-monitor/archive`，可通过 `journalctl --user -u dm-archive.service` 回查结果。用 `systemctl --user start dm-archive.service` 手工触发一次到期检查，或用下节的 `archive verify` 独立复核已发布归档。宿主执行条件与调度见 [Deployment](contracts/deployment.md#宿主定时任务)。
+
 ## 周末归档和回读
 
 归档 CLI 使用 Python 标准库。完整格式和状态见 [交易日归档契约](contracts/trading-day-archive.md)。源根目录使用部署的 `data/` 和 `stock-data/`，归档、下载和恢复分别使用独立目录。以现有 WSL 宿主只读命名空间为例，先设置 `FORMAL`、`OBS`、`SERVER`、`COLLECTION_REVISION` 和 `IMAGE_DIGEST`。使用批次注册表时，传 `--observer-dir "$OBS" --observer-session auto`，归档按交易日选择部署，也可指定批次 ID。省略 `--collection-revision` 和 `--image` 可按历史配置读取；若传入则须与所选批次一致。在确认年历文件及股票规则对应固定采集版本后传入 `--calendar-bound`。使用显式 `--calendar-dir` 指定审核 CFFEX 年历目录时，周末范围查询也使用该目录。

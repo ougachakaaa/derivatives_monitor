@@ -15,7 +15,7 @@ from unittest.mock import patch
 from data_provider.market_calendar import DEFAULT_DIRECTORY, ZONE
 from data_provider.storage import Store
 from data_provider.tests.runtime_fixture import create_runtime_schema, write_runtime
-from scripts import archive
+from scripts import archive, archive_schedule
 from scripts.archive_collect import save
 from scripts.archive_format import digest, encode, json_file
 from scripts.archive_sources import backup
@@ -143,6 +143,30 @@ class ArchiveTest(unittest.TestCase):
         self.assertFalse(any(path.is_symlink() or path.name == '.env' for path in root.rglob('*')))
         universe = json_file(root / 'universe' / GENERATION / 'manifest.json')
         self.assertNotIn('api_key', universe)
+
+    def test_automatic_schedule_review_keeps_verified_market(self):
+        after_close = INITIAL.replace(minute=10)
+        self.publication("UNKNOWN")
+        with patch.object(archive_schedule, "read_only_mount", return_value=True), redirect_stdout(io.StringIO()):
+            result, = archive_schedule.run_schedule(self.source, self.observer, self.server, after_close)
+            self.assertEqual(result["status"], "created")
+            self.assertEqual(result["sources"]["market"], "available")
+            self.assertEqual(archive_schedule.run_schedule(self.source, self.observer, self.server, after_close), [])
+            self.publication("FAIL", "review")
+            from scripts.archive_collect import daily_source
+            with patch("scripts.archive_collect.daily_source", side_effect=lambda *args, **kwargs: (
+                    {"state": "unreadable", "reason": "TEST DOUBLE backup timeout"} if args[3] == "market"
+                    else daily_source(*args, **kwargs))):
+                reviewed, = archive_schedule.run_schedule(self.source, self.observer, self.server, REVIEW)
+            self.assertEqual(reviewed["status"], "created")
+            self.assertEqual(reviewed["stage"], "reviewed")
+            self.assertEqual(reviewed["retained_inputs"], ["market"])
+            self.assertNotEqual(result["revision"], reviewed["revision"])
+            self.assertTrue((self.server / DAY / result["revision"] / "manifest.json").is_file())
+            self.assertEqual(archive_schedule.run_schedule(self.source, self.observer, self.server, REVIEW), [])
+        for value in ("20270101", "20270102", "20270103"):
+            self.assertFalse(archive_schedule.eligible(value, datetime(2027, 1, 5, tzinfo=ZONE)))
+        self.assertTrue(archive_schedule.eligible("20270104", datetime(2027, 1, 5, tzinfo=ZONE)))
 
     def test_registered_cross_deployment_archive_preserves_raw_and_blocks_cleanup(self):
         first = "1" * 32

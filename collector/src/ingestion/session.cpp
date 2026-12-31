@@ -50,6 +50,29 @@ void CtpSession::OnHeartBeatWarning(int elapsed) {
     Callback([&] { Log("event=heartbeat_warning elapsed_seconds=", elapsed); });
 }
 
+void CtpSession::SummarizeLoginError() {
+    if (!login_error_count_) return;
+    Log("event=login_error_summary error_id=", login_error_, " first_us=", first_login_error_us_,
+        " last_us=", last_login_error_us_, " count=", login_error_count_,
+        " duration_us=", last_login_error_us_ - first_login_error_us_);
+}
+
+void CtpSession::RecordLoginError(int error) {
+    const auto now = NowUs();
+    if (!login_error_count_ || login_error_ != error) {
+        SummarizeLoginError();
+        login_error_ = error;
+        login_error_count_ = 0;
+        first_login_error_us_ = next_login_summary_us_ = now;
+    }
+    last_login_error_us_ = now;
+    ++login_error_count_;
+    if (now >= next_login_summary_us_) {
+        SummarizeLoginError();
+        next_login_summary_us_ = now + 1'800'000'000LL;
+    }
+}
+
 void CtpSession::OnRspUserLogin(CThostFtdcRspUserLoginField* response, CThostFtdcRspInfoField* info, int id, bool last) {
     Callback([&] {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -62,9 +85,12 @@ void CtpSession::OnRspUserLogin(CThostFtdcRspUserLoginField* response, CThostFtd
             status_.ever_logged_in = true;
             status_.login_day = ctp::FieldString(response->TradingDay);
             next_subscription_ms_ = next_expiry_check_ms_ = 0;
+            SummarizeLoginError();
+            login_error_count_ = 0;
+            Log("event=login_response request_id=", id, " error_id=0 logged_in=1 trading_day=", status_.login_day);
+        } else {
+            RecordLoginError(error ? error : -1);
         }
-        Log("event=login_response request_id=", id, " error_id=", error,
-            " logged_in=", status_.logged_in, " trading_day=", status_.login_day);
     });
 }
 
@@ -127,7 +153,7 @@ void CtpSession::OnRtnDepthMarketData(CThostFtdcDepthMarketDataField* data) {
     });
 }
 
-void CtpSession::Pump(std::int64_t now_ms) {
+void CtpSession::Pump(std::int64_t now_ms, bool quiet) {
     CheckFailure();
     int login_id = 0;
     std::uint64_t connection = 0;
@@ -141,9 +167,11 @@ void CtpSession::Pump(std::int64_t now_ms) {
             if (login_pending_ && now_ms >= login_deadline_ms_) {
                 login_pending_ = false;
                 next_login_ms_ = now_ms + config_.retry_interval_seconds * 1000;
-                Log("event=login_timeout request_id=", active_login_id_);
+                RecordLoginError(-2);
             }
-            if (!login_pending_ && now_ms >= next_login_ms_) {
+            if (!login_pending_ && now_ms >= next_login_ms_ &&
+                (!quiet || !last_login_request_ms_ || now_ms - last_login_request_ms_ >= 60'000)) {
+                last_login_request_ms_ = now_ms;
                 login_id = active_login_id_ = ++request_id_;
                 login_pending_ = true;
                 login_deadline_ms_ = now_ms + config_.connect_timeout_seconds * 1000;
@@ -185,12 +213,13 @@ void CtpSession::Pump(std::int64_t now_ms) {
         ctp::CopyField(request.BrokerID, config_.broker_id); ctp::CopyField(request.UserID, config_.user_id);
         ctp::CopyField(request.Password, config_.password); ctp::CopyField(request.UserProductInfo, config_.user_product_info);
         const int result = api_.ReqUserLogin(&request, login_id);
-        Log("event=login_request request_id=", login_id, " result=", result);
+        if (!quiet && result == 0) Log("event=login_request request_id=", login_id, " result=0");
         if (result != 0) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (status_.connections == connection && active_login_id_ == login_id && login_pending_) {
                 login_pending_ = false;
                 next_login_ms_ = now_ms + config_.retry_interval_seconds * 1000;
+                RecordLoginError(result);
             }
         }
     }

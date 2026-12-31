@@ -14,6 +14,8 @@ from scripts.observation_audit import at, stamp, us
 ROOT = Path.home() / ".local/state/derivatives-monitor/observation"
 SESSION_ID = re.compile(r"(?:[a-f0-9]{32}|m1-pilot)")
 LEGACY = "m1-pilot"
+DOCKER_TIME = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+                         r"(?:\.([0-9]{1,9}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
 
 
 def session_path(root, session_id):
@@ -68,10 +70,12 @@ def require_writable(config, now, day=None, cutoff=None):
 
 
 def read_time(value):
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError("session timestamps require a timezone")
-    return us(parsed)
+    match = DOCKER_TIME.fullmatch(value)
+    if match is None:
+        raise ValueError("expected an RFC3339 timestamp with a timezone")
+    base, fraction, offset = match.groups()
+    micros = (fraction or "").ljust(6, "0")[:6]
+    return us(datetime.fromisoformat(f"{base}.{micros}{'+00:00' if offset == 'Z' else offset}"))
 
 
 def install(root, session_id, label, formal_root, project, image, revision,

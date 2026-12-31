@@ -37,7 +37,7 @@ Universe 在容器内独立运行，复用既有数据目录和文件锁，执�
 
 ### Docker heartbeat 自动恢复
 
-管理器直接持有本次 Collector 的私有进展 socket。保留 WP3 的 Run、阶段和成功 publication 绑定。启动、首次有效清单及换月沿用既有 15 秒首次运行宽限、10 秒稳态窗口及每秒检查、连续两次确认。已绑定 Run 的 SQLite publication 暂时失败时仍允许主循环推进，诊断分别显示 publication 过期。检测到主循环失效后，管理器 TERM，最多等 30 秒后 KILL，回收预算 2 秒。配置内的最坏重新启动预算为稳态约 104 秒、启动约 109 秒，包含 60 秒最大重启退避。人工关闭时 Collector 最多等待 55 秒、其他组件最多 18 秒，随后强杀并回收。Compose 停止宽限 60 秒。上述预算依赖宿主调度与进程能够被回收；真实前置登录和首笔 Market 提交另行验收。
+管理器直接持有本次 Collector 的私有进展 socket。保留 WP3 的 Run、阶段和成功 publication 绑定。启动、首次有效清单及换月沿用既有 15 秒首次运行宽限、10 秒稳态窗口及每秒检查、连续两次确认。已绑定 Run 的 SQLite publication 暂时失败时仍允许主循环推进，诊断分别显示 publication 过期，连续检查发现已绑定 Run 超过 20 秒未提交时也会恢复该进程。股票主循环使用独立的进度通道，30 秒无进展时终止进程组并按原退避重启。检测到主循环失效后，管理器 TERM，最多等 30 秒后 KILL，回收预算 2 秒。配置内的最坏重新启动预算为稳态约 104 秒、启动约 109 秒，包含 60 秒最大重启退避。人工关闭时 Collector 最多等待 55 秒、其他组件最多 18 秒，随后强杀并回收。Compose 停止宽限 60 秒。上述预算依赖宿主调度与进程能够被回收；真实前置登录和首笔 Market 提交另行验收。
 
 <a id="native-heartbeat-recovery"></a>
 
@@ -63,6 +63,10 @@ Universe 在容器内独立运行，复用既有数据目录和文件锁，执�
 只要主循环持续发布，CTP disconnect、login 等待、subscription recovery 及无 Tick 均不触发 Process restart。`systemctl stop` 和 native `stop` 不触发 `Restart=always`；停止期间包装器只清理子进程。Universe 仅使用 manager 的 `try-restart` 重启仍活跃的 unit，不通过“先查 active、再 restart”重新拉起已停止的服务。用户管理器以后重新启动时，enabled 服务的启动语义仍沿用[生命周期](#生命周期)。
 
 工程验收使用独立的 `native-recovery` profile，保留真实 user systemd 状态、Process/Run 身份变化、恢复时间及新 Run Market commit，具体命令见 [Repository Verification](../../tests/README.md)。TEST DOUBLE 只证明自动恢复机制；Docker 闭环与真实 CTP 恢复分别见 [Acceptance](../acceptance.md#collector-第一阶段可靠性缺口)。
+
+## 宿主定时任务
+
+单容器部署使用同一固定 revision 的宿主观察器和只读归档工具。systemd user manager 在 16:00 生成日报，16:10 归档，08:40 复核，08:45 检查复核变化。17:15 和 20:15 提供补偿机会，持久 timer 恢复后也会查找遗漏交易日。交易日历与归档策略见 [Trading Day Archive](trading-day-archive.md)，安装和回查见 [Operations](../operations.md#宿主自动归档)。
 
 ## 长期运行环境前提
 

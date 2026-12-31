@@ -2,9 +2,26 @@
 from collections import defaultdict
 
 from scripts.observation_audit import at
+from scripts.observation_session import read_time
 
 CONTAINER_FIELDS = ("id", "image_sha", "started", "restart_count")
 ROLES = {"ctp": "collector", "stock": "stock"}
+
+
+def session_container(config, container):
+    session = config.get("session") if "session_id" in config else None
+    if not session or not container.get("id") or not container.get("started"):
+        return None
+    if (container["id"], container["started"]) == (session["container_id"], session["container_started"]):
+        return "initial"
+    try:
+        if (container.get("running_count") == 1 and container.get("image_sha") == config["image_sha"]
+                and container.get("revision") == config["collection_revision"]
+                and read_time(container["started"]) > session["started_us"]):
+            return "recovered"
+    except (KeyError, ValueError):
+        pass
+    return "foreign"
 
 
 def assess_identity(config, day, samples, ctp, stock, runtime, required_slots):
@@ -16,7 +33,6 @@ def assess_identity(config, day, samples, ctp, stock, runtime, required_slots):
     deployments = set()
     source_runs = {name: set() for name in ROLES}
     processes = {name: set() for name in ROLES}
-    session = config.get("session") if "session_id" in config else None
     for row in scoped:
         slot = row["slot_us"]
         container = row.get("container", {})
@@ -29,9 +45,11 @@ def assess_identity(config, day, samples, ctp, stock, runtime, required_slots):
             conflicts["formal_container_not_unique_and_running"].append(slot)
         if health in ("unhealthy", "starting") or container.get("oom_killed"):
             conflicts["formal_container_unhealthy"].append(slot)
-        if (session and container.get("id") and container.get("started")
-                and (container["id"], container["started"]) != (session["container_id"], session["container_started"])):
+        relation = session_container(config, container)
+        if relation == "foreign":
             conflicts["formal_container_outside_session"].append(slot)
+        elif relation == "recovered" and at(day, 0) <= read_time(container["started"]) <= close:
+            conflicts["formal_container_restarted_on_date"].append(slot)
         if container.get("image_sha") and container["image_sha"] != config["image_sha"]:
             conflicts["formal_image_mismatch"].append(slot)
         if revision and config.get("collection_revision") and revision != config["collection_revision"]:

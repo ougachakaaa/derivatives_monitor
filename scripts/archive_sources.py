@@ -59,7 +59,7 @@ def open_ro(path, immutable=False, timeout=0.1):
     return db
 
 
-def backup(path, lock, output):
+def backup(path, lock, output, online_seconds=2.8):
     with shared_lock(lock) as closed:
         wal, shm, journal = sidecars(path)
         if journal.exists() and journal.stat().st_size:
@@ -69,12 +69,14 @@ def backup(path, lock, output):
             raise ValueError('online WAL requires a read-only mount and existing WAL/SHM')
         start = datetime.now(ZONE).isoformat()
         with closing(open_ro(path, immutable)) as source, closing(sqlite3.connect(output)) as destination:
-            deadline = time.monotonic() + (55 if closed else 2.8)
+            deadline = time.monotonic() + (55 if closed else online_seconds)
 
             def progress(status, remaining, total):
                 if time.monotonic() >= deadline:
                     raise TimeoutError('SQLite backup deadline exceeded')
 
+            if not immutable:
+                source.execute('BEGIN')
             source.execute('SELECT name FROM sqlite_master LIMIT 1').fetchone()
             source.backup(destination, pages=256, sleep=0.01, progress=progress)
             finish = datetime.now(ZONE).isoformat()
@@ -142,7 +144,7 @@ def main():
         if spec['kind'] == 'runtime':
             result = runtime_slice(Path(spec['path']), spec['day'], spec['runs'], spec['bounds'], spec['reviewed'])
         else:
-            result = backup(Path(spec['path']), Path(spec['lock']), Path(spec['output']))
+            result = backup(Path(spec['path']), Path(spec['lock']), Path(spec['output']), spec.get('online_seconds', 2.8))
     except (OSError, sqlite3.Error, ValueError) as error:
         result = {'error': str(error)}
     print(json.dumps(result))

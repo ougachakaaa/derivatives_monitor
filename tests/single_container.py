@@ -134,6 +134,7 @@ def main():
     override = work / "override.json"
     override.write_text(json.dumps({"services": {"monitor": {
         "environment": {
+            "DM_TEST_MARKET_PHASE": "active",
             "DM_TEST_COLLECTOR_PRELOAD": "/opt/test/libfake_md.so:/opt/test/faults.so",
             "DM_TEST_COLLECTOR_DM_TEST_SCENARIO": "wp3-recovery",
             "DM_TEST_COLLECTOR_DM_TEST_CONTROL": "/app/flow/control",
@@ -235,6 +236,11 @@ def main():
         stock_pid = processes()["stock"]["pid"]
         fault("stock")
         until("stock crash recovery", lambda: (new := processes()["stock"]["pid"]) and new != stock_pid)
+        stock_pid = processes()["stock"]["pid"]
+        run("docker", "exec", cid, "/usr/bin/python3", "-c", "import os, signal, sys; "
+            "os.kill(int(sys.argv[1]), signal.SIGSTOP)", str(stock_pid))
+        until("stock stalled PID recovery", lambda: (new := processes()["stock"]["pid"]) and new != stock_pid, 85)
+        assert "service=stock event=main_loop_stale" in run("docker", "logs", cid, stderr=subprocess.STDOUT)
         for role in ("query", "dashboard"):
             prior = processes()[role]["pid"]
             fault(role)
@@ -266,8 +272,16 @@ def main():
         assert processes()["collector"]["pid"] and runtime()[0] == replacement[0]
         before = event_path.read_text().splitlines()
         assert before.count("create") == 1, before
-        run(*compose, "restart", "monitor", env=env)
-        assert ids() == [cid]
+        prior_restart_count = int(run("docker", "inspect", "--format", "{{.RestartCount}}", cid))
+        supervisor_exit = subprocess.run(
+            ("docker", "exec", cid, "/usr/bin/python3", "-c",
+             "import os, pathlib, signal; "
+             "os.kill(int(pathlib.Path('/proc/1/task/1/children').read_text().split()[0]), signal.SIGKILL)"),
+            cwd=ROOT, capture_output=True, timeout=15, check=False)
+        until("Docker restart policy after supervisor exit",
+              lambda: int(run("docker", "inspect", "--format", "{{.RestartCount}}", cid)) > prior_restart_count, 40)
+        assert ids() == [cid], supervisor_exit.stderr
+        until("HTTP after Docker restart", lambda: _web_ready(assert_web))
         run(*compose, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", env=env)
         assert len(ids()) == 1 and cid != ids()[0]
         cid = ids()[0]

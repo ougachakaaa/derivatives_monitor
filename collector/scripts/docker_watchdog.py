@@ -86,7 +86,11 @@ class Progress:
     def stale_reason(self, now):
         if self.phase in ("starting", "initializing"):
             return "startup_timeout" if now - self.started > STARTUP else None
-        return "main_loop_stale" if now - self.last_progress > STALE else None
+        if now - self.last_progress > STALE:
+            return "main_loop_stale"
+        if self.phase == "active" and now - self.last_commit > 20 * SECOND:
+            return "runtime_publication_stale"
+        return None
 
     def health(self, now):
         stale = self.stale_reason(now)

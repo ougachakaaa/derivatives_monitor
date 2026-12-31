@@ -62,7 +62,7 @@ public:
     void OnRspSubMarketData(CThostFtdcSpecificInstrumentField*, CThostFtdcRspInfoField*, int, bool) override;
     void OnRspError(CThostFtdcRspInfoField*, int, bool) override;
     void OnRtnDepthMarketData(CThostFtdcDepthMarketDataField*) override;
-    void Pump(std::int64_t now_ms = SteadyMs());
+    void Pump(std::int64_t now_ms = SteadyMs(), bool quiet = false);
     SessionStatus Status() const { std::lock_guard<std::mutex> lock(mutex_); return status_; }
     RuntimeSnapshot Snapshot() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -105,7 +105,12 @@ private:
     bool login_pending_ = false;
     int request_id_ = 0, active_login_id_ = 0;
     std::int64_t login_deadline_ms_ = 0, next_login_ms_ = 0, next_subscription_ms_ = 0;
-    std::int64_t next_expiry_check_ms_ = 0;
+    std::int64_t next_expiry_check_ms_ = 0, last_login_request_ms_ = 0;
+    int login_error_ = 0;
+    std::uint64_t login_error_count_ = 0;
+    std::int64_t first_login_error_us_ = 0, last_login_error_us_ = 0, next_login_summary_us_ = 0;
+    void RecordLoginError(int error);
+    void SummarizeLoginError();
     std::atomic<bool> failed_{false};
     std::string failure_;
 };

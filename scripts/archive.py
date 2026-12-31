@@ -174,8 +174,33 @@ def create(args, day, now):
     with day_lock(directory), tempfile.TemporaryDirectory(prefix='.create-', dir=directory) as temporary:
         staged = Path(temporary) / 'payload'
         staged.mkdir()
-        manifest = collect(staged, args, day, now)
         previous = latest(ArchiveSource(args.store), day)
+        automatic = getattr(args, 'automatic', False)
+        previous_path = directory / previous if previous else None
+        old = None
+        if automatic and previous:
+            try:
+                old = valid_local(previous_path, day, previous)
+            except ERRORS:
+                pass
+        retained = []
+
+        def recover_inputs(folder, sources):
+            if old is None or parse_day(day) >= now.date():
+                return
+            for kind in ('market', 'stock'):
+                prior = old['sources'][kind]
+                if sources[kind]['state'] in ('missing', 'unreadable') and prior['state'] == 'available':
+                    filename = f'{kind}.sqlite.gz'
+                    shutil.copyfile(regular(previous_path, filename), folder / filename)
+                    sources[kind] = prior
+                    retained.append(kind)
+
+        manifest = collect(staged, args, day, now, recover_inputs=recover_inputs if automatic else None)
+        if old and any(source['state'] == 'available' and manifest['sources'][kind]['state'] != 'available'
+                       for kind, source in old['sources'].items() if kind != 'observer'):
+            return dict(summary(old, 'retained', previous), reason='available_input_could_not_be_replaced',
+                        candidate_states={kind: source['state'] for kind, source in manifest['sources'].items()})
         known = [manifest['sources'][source]['state'] for source in ('market', 'stock', 'runtime')]
         if all(state not in ('available', 'partial') for state in known):
             return dict(day=day, status='missing', sources=manifest['sources'])
@@ -187,7 +212,7 @@ def create(args, day, now):
             except ERRORS:
                 pass
             else:
-                return summary(manifest, 'unchanged', previous)
+                return dict(summary(manifest, 'unchanged', previous), retained_inputs=retained)
         sequence = int(previous[1:9]) + 1 if previous else 1
         revision = f'r{sequence:08d}-{fingerprint}'
         manifest.update(revision=revision, previous_revision=previous, created_at=now.isoformat())
@@ -195,7 +220,7 @@ def create(args, day, now):
         (staged / 'manifest.sha256').write_text(file_digest(manifest_path) + '\n')
         verify(staged, day, revision, Path(temporary) / 'check')
         publish(staged, directory / revision)
-        return summary(manifest, 'created', revision)
+        return dict(summary(manifest, 'created', revision), retained_inputs=retained)
 
 
 def summary(manifest, status, revision=None):

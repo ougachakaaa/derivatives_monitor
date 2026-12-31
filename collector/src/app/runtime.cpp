@@ -3,10 +3,32 @@
 #include "observability/runtime_status.hpp"
 #include "persistence/sqlite_store.hpp"
 
+#include <algorithm>
 #include <thread>
 
 namespace collector {
 namespace {
+
+std::string MarketPhase(std::int64_t wall_us) {
+    std::ifstream input("/run/dm/market-phase");
+    std::string phase;
+    std::int64_t expires = 0;
+    if (input >> phase >> expires && expires > wall_us / 1'000'000) return phase;
+    return "unknown";
+}
+
+bool RuntimeChanged(const RuntimeSnapshot& a, const RuntimeSnapshot& b) {
+    const auto& x = a.session;
+    const auto& y = b.session;
+    if (x.connected != y.connected || x.logged_in != y.logged_in || x.connections != y.connections ||
+        x.disconnections != y.disconnections || a.aggregation.ticks_received != b.aggregation.ticks_received)
+        return true;
+    return !std::equal(x.instruments.begin(), x.instruments.end(), y.instruments.begin(), y.instruments.end(),
+        [](const auto& left, const auto& right) {
+            return left.first == right.first && left.second.subscription == right.second.subscription &&
+                   left.second.error_id == right.second.error_id;
+        });
+}
 
 void Report(const RuntimeSnapshot& snapshot, const DailyBarStore& store, bool details) {
     const auto& status = snapshot.session;
@@ -110,13 +132,12 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
     };
     const auto* profile_setting = std::getenv("DM_RUNTIME_PROFILE");
     const bool profile = profile_setting && std::string_view(profile_setting) == "1";
-    const auto publish = [&](ProcessState state) {
+    const auto publish = [&](ProcessState state, const RuntimeSnapshot& snapshot) {
         const auto snapshot_started = std::chrono::steady_clock::now();
-        const auto snapshot = session->Snapshot();
         const auto write_started = std::chrono::steady_clock::now();
         RuntimeWriteTiming timing;
         const auto published_us = runtime_status.Publish(snapshot, store, state, NowUs(), profile ? &timing : nullptr);
-        if (config.instruments.size() >= 100)
+        if (profile && config.instruments.size() >= 100)
             ctp::Log("event=runtime_write run_id=", store.RunId(), " write_us=",
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - write_started).count());
@@ -145,33 +166,57 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
                     std::chrono::steady_clock::now() - coverage_started).count());
         aggregator.PruneRuntimeIntervalsBefore(runtime_status.CurrentIntervalStartUs());
         store.PruneRuntimeIntervalsBefore(runtime_status.CurrentIntervalStartUs());
-        if (progress && (state == ProcessState::Starting || state == ProcessState::Running))
-            progress->Send("runtime", store.RunId(), published_us.value_or(0));
+        return published_us;
+    };
+    const auto progress_update = [&](std::int64_t committed = 0) {
+        if (progress) progress->Send("runtime", store.RunId(), committed);
     };
     try {
-        publish(ProcessState::Starting);
+        auto previous = session->Snapshot();
+        progress_update(publish(ProcessState::Starting, previous).value_or(0));
         connect();
         auto next_status_ms = started_ms;
         auto next_heartbeat_ms = started_ms;
-        std::int64_t logged_in_ms = -1, reconnect_ms = 0;
+        auto next_publication_ms = started_ms;
+        std::int64_t logged_in_ms = -1, disconnected_ms = 0;
+        std::uint64_t published_bars = 0;
+        std::string phase;
         bool switched = false;
         while (!stop) {
             const auto now_ms = SteadyMs();
             if (session->Fenced() && api) {
                 release();
                 session->CheckFailure();
-                reconnect_ms = now_ms + config.retry_interval_seconds * 1000;
+                disconnected_ms = now_ms;
             }
-            if (!api && now_ms >= reconnect_ms) {
+            const auto reconnect_interval = phase == "closed" ?
+                std::max(60, config.retry_interval_seconds) : config.retry_interval_seconds;
+            if (!api && now_ms - disconnected_ms >= reconnect_interval * 1000LL) {
                 const auto previous = session->Status();
                 create(previous.connections, previous.disconnections);
                 connect();
             }
-            if (api) session->Pump(now_ms);
+            if (api) session->Pump(now_ms, phase == "closed" || phase == "lunch");
             flush();
             if (logged_in_ms < 0 && session->HasLoggedIn()) logged_in_ms = now_ms;
             if (now_ms >= next_heartbeat_ms) {
-                publish(logged_in_ms < 0 ? ProcessState::Starting : ProcessState::Running);
+                const auto current_phase = MarketPhase(NowUs());
+                const bool quiet = current_phase == "closed" || current_phase == "lunch";
+                const auto current = session->Snapshot();
+                if (now_ms >= next_publication_ms || current_phase != phase ||
+                    store.BarsWritten() != published_bars || RuntimeChanged(current, previous)) {
+                    const auto published = publish(logged_in_ms < 0 ? ProcessState::Starting : ProcessState::Running, current);
+                    progress_update(published.value_or(0));
+                    if (published) {
+                        next_publication_ms = now_ms + (quiet ? 7000 : 1000);
+                        published_bars = store.BarsWritten();
+                        previous = current;
+                    }
+                } else {
+                    progress_update();
+                }
+                if (phase != current_phase) next_status_ms = now_ms;
+                phase = current_phase;
                 next_heartbeat_ms = now_ms + 1000;
                 if (reload && reload()) {
                     if (progress) progress->Send("switching_run", store.RunId());
@@ -180,8 +225,9 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
                 }
             }
             if (now_ms >= next_status_ms) {
-                Report(session->Snapshot(), store, config.log_instrument_details);
-                next_status_ms = now_ms + config.status_interval_seconds * 1000;
+                const bool quiet = phase == "closed" || phase == "lunch";
+                Report(session->Snapshot(), store, !quiet && config.log_instrument_details);
+                next_status_ms = now_ms + (quiet ? 1800 : config.status_interval_seconds) * 1000LL;
             }
             if (config.run_seconds > 0 && logged_in_ms >= 0 &&
                 now_ms - logged_in_ms >= static_cast<std::int64_t>(config.run_seconds) * 1000) break;
@@ -200,13 +246,13 @@ int RunCollector(const Config& config, const volatile std::sig_atomic_t& stop, A
                 " message=\"", error.what(), "\"");
             throw;
         }
-        publish(ProcessState::Stopped);
+        publish(ProcessState::Stopped, session->Snapshot());
         ctp::Log("utc_us=", NowUs(), " event=stop run_id=", store.RunId(),
             " reason=", stop ? "signal" : switched ? "universe_changed" : "run_window_complete", " bars_written=", store.BarsWritten());
         return 0;
     } catch (...) {
         release();
-        publish(ProcessState::Failed);
+        publish(ProcessState::Failed, session->Snapshot());
         ctp::Log("utc_us=", NowUs(), " event=collector_failed run_id=", store.RunId(),
             " bars_written=", store.BarsWritten());
         throw;

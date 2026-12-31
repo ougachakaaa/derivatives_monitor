@@ -44,7 +44,7 @@ def read_worker(kind, path, *, budget=3, **kwargs):
     return record
 
 
-def daily_source(folder, root, day, kind):
+def daily_source(folder, root, day, kind, *, automatic=False):
     path = root / (day + '.sqlite')
     if not path.exists() and not path.is_symlink():
         return dict(state='missing', reason='day_database_absent')
@@ -52,11 +52,14 @@ def daily_source(folder, root, day, kind):
     try:
         with tempfile.TemporaryDirectory(dir=folder) as temporary:
             output = Path(temporary) / path.name
+            online_seconds = 18 if automatic else 2.8
+            online_budget = online_seconds + 1
             with shared_lock(lock) as closed:
                 try:
-                    details = read_worker(kind, path, lock=str(lock), output=str(output), budget=60 if closed else 3)
+                    details = read_worker(kind, path, lock=str(lock), output=str(output), budget=60 if closed else online_budget,
+                                          online_seconds=online_seconds)
                 except (TimeoutError, ValueError) as error:
-                    if closed or 'timed out' not in str(error) and 'deadline exceeded' not in str(error):
+                    if automatic or closed or 'timed out' not in str(error) and 'deadline exceeded' not in str(error):
                         raise
                     retry = Path(temporary) / 'retry.sqlite'
                     details = read_worker(kind, path, lock=str(lock), output=str(retry))
@@ -343,7 +346,7 @@ def configured_observer(settings, day):
         return None, None, 'observation_session_metadata_unverified'
 
 
-def collect(folder, settings, day, now):
+def collect(folder, settings, day, now, *, recover_inputs=None):
     root = settings.source_root
     reviewed = now >= datetime.combine(parse_day(day) + timedelta(days=1), wall_time(8, 40), ZONE)
     observer_dir, observer_config, association_issue = configured_observer(settings, day)
@@ -358,9 +361,12 @@ def collect(folder, settings, day, now):
         deployment.update(observation_session_id=meta['id'], observation_session_state='date_matched')
     elif association_issue:
         deployment['observation_session_state'] = 'ambiguous'
-    sources = {'market': daily_source(folder, root / 'data', day, 'market')}
+    automatic = getattr(settings, 'automatic', False)
+    sources = {'market': daily_source(folder, root / 'data', day, 'market', automatic=automatic)}
     sources['stock'] = (dict(state='disabled', reason='explicitly_disabled') if settings.stock_disabled
-                        else daily_source(folder, root / 'stock-data', day, 'stock'))
+                        else daily_source(folder, root / 'stock-data', day, 'stock', automatic=automatic))
+    if recover_inputs:
+        recover_inputs(folder, sources)
     sources['runtime'], generations = runtime_source(folder, root / 'data', day, sources['market'], reviewed)
     sources['universe'] = universe_source(folder, root / 'data', sources['market'], generations)
     sources['calendar'] = calendars(folder, settings.calendar_dir, day, deployment)

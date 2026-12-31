@@ -33,7 +33,8 @@ registry="$HOME/.local/state/derivatives-monitor/observation"
 state="$registry/sessions/$session_id"
 units="$HOME/.config/systemd/user"
 release="$share/$revision"
-if [[ "$share/" == "$formal_root/"* || "$state/" == "$formal_root/"* ]]; then
+archive="$HOME/.local/state/derivatives-monitor/archive"
+if [[ "$share/" == "$formal_root/"* || "$state/" == "$formal_root/"* || "$archive/" == "$formal_root/"* ]]; then
     printf 'Observer paths must be outside the formal deployment\n' >&2
     exit 2
 fi
@@ -139,9 +140,45 @@ Persistent=true
 WantedBy=timers.target
 UNIT
 
+cat > "$units/dm-archive.service" <<UNIT
+[Unit]
+Description=Derivatives Monitor trading-day archive
+After=dm-observation-report.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=$release
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m scripts.archive_schedule --source-root $formal_root --observer-dir $registry --store $archive
+TimeoutStartSec=20min
+Nice=15
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+PrivateUsers=yes
+ReadOnlyPaths=$formal_root $release $registry
+UNIT
+
+cat > "$units/dm-archive.timer" <<'UNIT'
+[Unit]
+Description=Archive after the close and review with missed-day compensation
+
+[Timer]
+OnCalendar=*-*-* 08:45:00 Asia/Shanghai
+OnCalendar=*-*-* 16:10:00 Asia/Shanghai
+OnCalendar=*-*-* 17:15:00 Asia/Shanghai
+OnCalendar=*-*-* 20:15:00 Asia/Shanghai
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 systemd-analyze --user verify "$units/dm-observation.service" "$units/dm-observation.timer" \
-    "$units/dm-observation-report.service" "$units/dm-observation-report.timer"
+    "$units/dm-observation-report.service" "$units/dm-observation-report.timer" \
+    "$units/dm-archive.service" "$units/dm-archive.timer"
 systemctl --user daemon-reload
-systemctl --user enable --now dm-observation.timer dm-observation-report.timer
+systemctl --user enable --now dm-observation.timer dm-observation-report.timer dm-archive.timer
 systemctl --user start dm-observation.service
 printf 'Observer revision %s installed at %s for session %s\n' "$revision" "$release" "$session_id"

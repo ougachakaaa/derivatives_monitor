@@ -16,7 +16,8 @@ from unittest.mock import patch
 from data_provider.market_calendar import ZONE
 from data_provider.tests.runtime_fixture import create_runtime_schema
 from scripts.archive_collect import configured_observer, observer_source
-from scripts.observation_session import install, seal
+from scripts.observation_session import install, read_time, seal
+from scripts.observation_identity import session_container
 from scripts.observation_audit import (BAR, SECOND, at, calendar_day, ctp_report, expected_buckets,
                                        runtime_report, subscription_issues)
 from scripts.observation_host import append, gap_event, observe, read_records, schedule, target_container
@@ -41,6 +42,29 @@ def market_values(run, code, bucket, *, commit=None):
 
 
 class ObservationTest(unittest.TestCase):
+    def test_docker_rfc3339nano_and_recovered_session(self):
+        original = "2026-12-30T08:52:21.745950543Z"
+        microseconds = read_time("2026-12-30T16:52:21.745950+08:00")
+        self.assertEqual(read_time(original), microseconds)
+        for digits in range(10):
+            seconds = "." + "123456789"[:digits] if digits else ""
+            self.assertEqual(read_time("2026-12-30T08:52:21" + seconds + "Z") % SECOND,
+                             int("123456789"[:digits].ljust(6, "0")[:6]))
+        for invalid in ("2026-12-30T08:52:21", "2026-12-30T08:52:21+01:99",
+                        "2026-12-30T08:52:21.1234567890Z", "2026-12-30T08:52:21+24:00"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                read_time(invalid)
+        config = dict(session_id="TEST DOUBLE", session=dict(container_id="TEST DOUBLE", container_started=original,
+                                   started_us=microseconds), image_sha="TEST DOUBLE IMAGE",
+                      collection_revision="TEST DOUBLE REVISION")
+        identity = dict(id="TEST DOUBLE", started=original, image_sha=config["image_sha"],
+                        revision=config["collection_revision"], running_count=1)
+        self.assertEqual(session_container(config, identity), "initial")
+        identity["started"] = "2026-12-31T12:00:00.000000001Z"
+        self.assertEqual(session_container(config, identity), "recovered")
+        self.assertEqual(session_container(config, dict(identity, id="TEST DOUBLE replacement")), "recovered")
+        self.assertEqual(session_container(config, dict(identity, revision="other")), "foreign")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="dm-observation-test-double-")
         self.addCleanup(tmp.cleanup)

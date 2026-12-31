@@ -1,5 +1,6 @@
 """Run TickFlow collection or read one stock trading day as CSV."""
 import argparse
+from contextlib import nullcontext
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 import fcntl
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import sqlite3
 import stat
 import sys
@@ -169,14 +171,49 @@ def live_status(totals, batch, blocked, now_ms, interval_ms):
     }
 
 
+class BatchLog:
+    def __init__(self):
+        self.failure = None
+        self.first = self.last = self.count = self.logged = 0
+
+    def record(self, outcome, now):
+        failure = None if outcome == "ok" else outcome
+        if failure != self.failure:
+            if self.failure is not None:
+                self.summary()
+            self.failure = failure
+            self.first = self.last = now
+            self.count = 0
+        if failure is not None:
+            self.count += 1
+            self.last = now
+            if self.count == 1 or now - self.logged >= 1_800_000:
+                self.logged = now
+                self.summary()
+
+    def summary(self):
+        print(f"tickflow outcome={self.failure} first_ms={self.first} last_ms={self.last} "
+              f"count={self.count} duration_ms={self.last - self.first}", flush=True)
+
+
+def watchdog_ping(channel):
+    if channel is not None:
+        try:
+            channel.send(b"progress", socket.MSG_DONTWAIT)
+        except (BlockingIOError, BrokenPipeError, ConnectionResetError):
+            pass
+
+
 def run(config_dir, data_dir, stop, clock=wall_ms):
     os.umask(0o077)
     with (data_dir / ".writer.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run_locked(config_dir, data_dir, stop, clock)
+        fd = os.getenv("DM_STOCK_WATCHDOG_FD")
+        with (socket.socket(fileno=int(fd)) if fd else nullcontext()) as channel:
+            run_locked(config_dir, data_dir, stop, clock, channel)
 
 
-def run_locked(config_dir, data_dir, stop, clock):
+def run_locked(config_dir, data_dir, stop, clock, channel=None):
     run_id = uuid4().hex
     settings_error = None
     enabled, symbols, interval = False, [], 60_000
@@ -195,8 +232,13 @@ def run_locked(config_dir, data_dir, stop, clock):
     active_day = None
     last = {}
     metrics = {}
+    last_publication = 0
+    previous_state = None
+    previous_quote = None
+    batch_log = BatchLog()
     try:
         while not stop.is_set():
+            watchdog_ping(channel)
             now = clock()
             market_time = shanghai_time(now)
             day = market_time.strftime("%Y%m%d")
@@ -214,6 +256,7 @@ def run_locked(config_dir, data_dir, stop, clock):
                           "latest_valid_source_ms": None, "last_valid_commit_ms": None}
             phase = session_state(market_time)
             retry_until = max(last.get("retry_until_ms") or 0, metrics.get("retry_until_ms") or 0)
+            result = None
             if not new_day and client and not auth_error and phase == "continuous":
                 if store is None and now >= retry_until:
                     store = DayStore(current)
@@ -224,7 +267,7 @@ def run_locked(config_dir, data_dir, stop, clock):
                     batch = result
                     remember_batch(totals, batch)
                     outcome = batch["outcome"]
-                    print(f"tickflow outcome={outcome}", flush=True)
+                    batch_log.record(outcome, now)
                     metrics = status_for(current)
                     retry_until = max(retry_until, metrics.get("retry_until_ms") or 0)
                     if outcome in ("invalid_credentials", "permission_denied"):
@@ -238,22 +281,34 @@ def run_locked(config_dir, data_dir, stop, clock):
                 "disabled" if not enabled else "unconfigured" if not key else
                 auth_error or ("rate_limited" if limited else phase)
             )
-            observed = {item: metrics.get(item) if metrics.get(item) is not None else last.get(item)
-                        for item in (*HISTORY_TIMES, "last_error")}
-            publish(data_dir, {
-                "schema_version": 2, "run_id": run_id, "heartbeat_ms": now, "request_day": day,
-                "enabled": enabled, "credentials_configured": bool(key), "symbols": symbols,
-                "interval_seconds": interval // 1000, "status": state, "session_state": phase,
-                **live_status(totals, batch, client is None or auth_error is not None, now, interval),
-                **metrics, **observed, "rate_limited": limited,
-                "retry_until_ms": retry_until or None,
-                "last_error": settings_error or auth_error or observed["last_error"],
-                **{k: metrics.get(k, 0) for k in DAY_COUNTS},
-            })
+            phase_changed = (phase, state) != previous_state
+            if phase_changed:
+                print(f"tickflow event=session phase={phase} status={state}", flush=True)
+            quote = live_status(totals, batch, client is None or auth_error is not None, now, interval)
+            if (new_day or phase_changed or result or quote != previous_quote
+                    or phase in ("continuous", "calendar_unknown")
+                    or now < last_publication or now - last_publication >= 20_000):
+                previous_state = phase, state
+                previous_quote = quote
+                last_publication = now
+                observed = {item: metrics.get(item) if metrics.get(item) is not None else last.get(item)
+                            for item in (*HISTORY_TIMES, "last_error")}
+                publish(data_dir, {
+                    "schema_version": 2, "run_id": run_id, "heartbeat_ms": now, "request_day": day,
+                    "enabled": enabled, "credentials_configured": bool(key), "symbols": symbols,
+                    "interval_seconds": interval // 1000, "status": state, "session_state": phase,
+                    **quote,
+                    **metrics, **observed, "rate_limited": limited,
+                    "retry_until_ms": retry_until or None,
+                    "last_error": settings_error or auth_error or observed["last_error"],
+                    **{k: metrics.get(k, 0) for k in DAY_COUNTS},
+                })
             # Replace the previous Run heartbeat before the first network call.
             if not new_day:
                 stop.wait(2)
     finally:
+        if batch_log.failure is not None:
+            batch_log.summary()
         if store is not None:
             store.close()
         if client is not None:

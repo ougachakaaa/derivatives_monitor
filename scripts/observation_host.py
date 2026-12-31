@@ -21,6 +21,7 @@ from data_provider.runtime_status import diagnostic, read_runtime_status
 from data_provider.storage import Store
 from scripts.collection_status import stock_status
 from scripts.observation_audit import MINUTE, READ_ERRORS, SECOND, at, calendar_day, stamp, us
+from scripts.observation_identity import session_container
 from scripts.observation_session import require_writable
 from stock_collector.store import read_only
 
@@ -345,10 +346,9 @@ def observe(config, now, *, force=False):
         if container["state"] == "running":
             if container["image_sha"] != config["image_sha"]:
                 alerts.append("unexpected_image")
-            if "session_id" in config:
-                session = config["session"]
-                if (container["id"], container["started"]) != (session["container_id"], session["container_started"]):
-                    alerts.append("unexpected_session_container")
+            current["session_container"] = session_container(config, container)
+            if current["session_container"] == "foreign":
+                alerts.append("unexpected_session_container")
             try:
                 output = json.loads(docker("exec", container["id"], "/usr/bin/python3",
                                            "/opt/deployment/container_runtime.py", "status"))
@@ -447,10 +447,18 @@ def observe(config, now, *, force=False):
             events.append(gap)
         old_signature = previous.get("signature") if previous else None
         signature = {"container": [container.get(key) for key in
-                                   ("id", "state", "health", "restart_count", "image_sha")],
+                                   ("id", "state", "health", "restart_count", "image_sha", "started")],
                      "ctp": [ctp.get(key) for key in ("run_id", "connected", "logged_in")],
                      "stock": current["stock"]["run_id"],
                      "processes": processes, "phase": phase}
+        old_container = previous.get("container", {}) if previous else {}
+        if (current.get("session_container") == "recovered"
+                and (container["id"], container["started"]) != (old_container.get("id"), old_container.get("started"))):
+            events.append({"kind": "container_recovered", "at_us": current["observed_us"],
+                           "previous": {key: old_container.get(key) for key in ("id", "started", "restart_count")},
+                           "current": {key: container[key] for key in ("id", "started", "restart_count")},
+                           "processes": processes, "runs": {"ctp": ctp.get("run_id"),
+                                                             "stock": current["stock"]["run_id"]}})
         if signature != old_signature:
             events.append({"kind": "state_change", "at_us": current["observed_us"],
                            "previous": old_signature, "current": signature})

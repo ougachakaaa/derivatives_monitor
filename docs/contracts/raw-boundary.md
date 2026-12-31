@@ -68,7 +68,7 @@
 - 运行库使用 `journal_mode=DELETE`、`synchronous=FULL`、100ms busy timeout。仅包含 `runs`、`current_status`、`instrument_status`、`runtime_snapshots` 四张事实表；不保存 Tick 明细、Market Bar 副本或派生 Health。
 - 当前 schema 是唯一有效 schema，不定义 Runtime 历史版本号、迁移、双读、双写或兼容层。producer 和只读消费者须校验当前表集合、字段及约束，不能仅凭旧 `user_version` 接受数据库。已有库不符合当前 schema 时明确失败，Collector 不自动迁移、修复或删除；空库初始化为事务。开发期旧库的显式重建边界见 [Deployment](deployment.md#数据与隔离)。
 - 新 Process Run 必须先成功 INSERT `runs`，再进入正式行情采集；创建失败记录错误并非零退出。任何正式 Market Bar 的 run_id 必须已存在于 Runtime runs 中。
-- 主循环约每 1 秒发布 Current Runtime Facts；同一 SQLite transaction 替换 `current_status` 和全部目标 `instrument_status`，并追加已经封存、尚未持久化的 `runtime_snapshots`。全部 commit 或全部 rollback，读者只能看到完整前一份或后一份。
+- 主循环通常约每 1 秒发布 Current Runtime Facts。单容器根据审核日历判定午休或闭市时，事实未变化可降至 7 秒，连接、订阅、行情推进和阶段变化仍在下一次主循环签到时发布。完整 15 秒 Runtime interval 的历史语义继续适用。同一 SQLite transaction 替换 `current_status` 和全部目标 `instrument_status`，并追加已经封存、尚未持久化的 `runtime_snapshots`。全部 commit 或全部 rollback，读者只能看到完整前一份或后一份。
 - `heartbeat_us` 是主循环本次签到时间，`updated_us` 与之相等；没有 Tick 也持续发布。不设置独立心跳线程，不以文件 mtime、Bar 时间或 CTP callback 代替主循环签到。
 - 运行期间 publication 打开或写入失败记录 `status_write_failed`，事务回滚，保留 immutable pending snapshots，继续 Market collection，在下一 publication 重试；不得单独推进磁盘 heartbeat。完整窗口在主循环封存后即成为不可变 pending fact，重试不得重算其状态、计数或 observed_us。进程在持久化前崩溃会使这些窗口永久缺失，restart 不补造。
 - 正常 stop 或可捕获 failure 最后尝试一次 Runtime transaction：追加完整 pending snapshots、替换当前两表为终止事实，并更新本 run 的 ended_us / terminal_state。current_status 为 stopped/failed，SDK 释放后的 session/订阅按下文清除。事务失败记录日志、保留最后成功事实，终止字段可保持 NULL；不等待当前未完成 Runtime 窗口结束。

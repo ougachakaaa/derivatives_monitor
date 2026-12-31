@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the managed deployment and its bounded, container-local operations."""
 import dataclasses
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,36 @@ SERVICES = {
               "--port", "8000", "--no-proxy-headers"),
     "dashboard": ("/usr/sbin/nginx", "-e", "stderr", "-g", "daemon off;"),
 }
+
+
+def collector_phase(now, directory):
+    from data_provider.market_calendar import Calendar
+    try:
+        calendar = Calendar(directory / f"{now.year}.json")
+        if not calendar.start <= now.date() <= calendar.end:
+            return "unknown"
+        today = now.strftime("%Y%m%d")
+        trading = any(day["trading_day"] == today for day in calendar.data["exchanges"]["CFFEX"]["days"])
+    except (OSError, ValueError, KeyError):
+        return "unknown"
+    minute = now.hour * 60 + now.minute
+    if not trading or minute < 540 or minute > 940:
+        return "closed"
+    if minute < 570:
+        return "preparation"
+    return "lunch" if 690 <= minute < 775 else "active"
+
+
+def publish_collector_phase(now, directory):
+    phase = collector_phase(now, directory)
+    if os.getenv("DM_TEST_COLLECTOR_PRELOAD") and os.getenv("DM_TEST_MARKET_PHASE") == "active":
+        phase = "active"
+    path = ROLE_ROOT / "collector/run/dm/market-phase"
+    pending = path.with_suffix(".tmp")
+    pending.write_text(f"{phase} {int(now.timestamp()) + 45}\n")
+    pending.chmod(0o644)
+    pending.replace(path)
+    return phase
 
 
 def spawn(role, command, *, env=None, inherited=(), stdout=None):
@@ -76,6 +107,7 @@ class Service:
     progress: watchdog.Progress | None = None
     channel: socket.socket | None = None
     next_check: int = 0
+    last_stock_progress: int = 0
 
     def start(self):
         self.started = time.monotonic()
@@ -95,13 +127,16 @@ class Service:
                 command += ("run",)
         else:
             command = self.command
-        if self.role == "collector":
+        if self.role in ("collector", "stock"):
             channel, child_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             try:
                 with child_end:
-                    self.progress = watchdog.Progress(time.monotonic_ns())
+                    now = time.monotonic_ns()
+                    self.progress = watchdog.Progress(now) if self.role == "collector" else None
+                    self.last_stock_progress = now
+                    key = "DM_WATCHDOG_FD" if self.role == "collector" else "DM_STOCK_WATCHDOG_FD"
                     self.child = spawn(self.role, command,
-                                       env={**env, "DM_WATCHDOG_FD": str(child_end.fileno())},
+                                       env={**env, key: str(child_end.fileno())},
                                        inherited=(child_end.fileno(),))
             except BaseException:
                 channel.close()
@@ -109,7 +144,8 @@ class Service:
             channel.setblocking(False)
             self.channel = channel
             self.next_check = 0
-            watchdog.log("spawn", supervisor_pid=os.getpid(), collector_pid=self.child.pid)
+            if self.role == "collector":
+                watchdog.log("spawn", supervisor_pid=os.getpid(), collector_pid=self.child.pid)
         else:
             self.child = spawn(self.role, command, env=env)
         print(f"service={self.role} event=started pid={self.child.pid}", flush=True)
@@ -129,8 +165,17 @@ class Service:
                 break
             if not packet:
                 break
-            self.progress.accept(packet, time.monotonic_ns())
+            if self.role == "stock":
+                if packet == b"progress":
+                    self.last_stock_progress = time.monotonic_ns()
+            else:
+                self.progress.accept(packet, time.monotonic_ns())
         now = time.monotonic_ns()
+        if self.role == "stock":
+            if now - self.last_stock_progress > 30 * watchdog.SECOND:
+                print(f"service=stock event=main_loop_stale pid={self.child.pid}", flush=True)
+                self.stop(18)
+            return
         if now < self.next_check:
             return
         self.next_check = now + watchdog.CHECK_INTERVAL
@@ -186,7 +231,7 @@ class Service:
                 "state": ("stopping" if self.deadline is not None else
                           "running" if self.child else "backoff"),
                 **({"watchdog": self.progress.health(time.monotonic_ns()).strip()}
-                   if self.channel is not None else {})}
+                   if self.progress is not None and self.channel is not None else {})}
 
 
 def serve_request(listener, services, stopping):
@@ -224,6 +269,13 @@ def supervise():
             shutil.copyfile(Path("/etc") / filename, ROLE_ROOT / role / "run/dm" / filename)
     if spawn(*ADMIN["preflight"]).wait() != 0:
         return 78
+    # Use the same audited, image-bound calendar as Universe. The native
+    # collector and the C++ binary have no dependency on Python calendars.
+    calendar_app = ROLE_ROOT / "universe/app"
+    sys.path.insert(0, str(calendar_app))
+    from data_provider.market_calendar import ZONE
+    calendar_directory = calendar_app / "data_provider/calendars"
+    phase, next_phase = None, 0
     services = {role: Service(role, command) for role, command in SERVICES.items()}
     access_path = ROLE_ROOT / "dashboard/run/dm/access.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener, \
@@ -236,6 +288,18 @@ def supervise():
         access_path.chmod(0o622)
         try:
             while not stopping:
+                if time.monotonic() >= next_phase:
+                    now = datetime.now(ZONE)
+                    current = publish_collector_phase(now, calendar_directory)
+                    if current != phase:
+                        print(f"service=collector event=market_phase phase={current}", flush=True)
+                        if current == "preparation":
+                            market = shutil.disk_usage(ROLE_ROOT / "collector/app/data")
+                            stock = shutil.disk_usage(ROLE_ROOT / "stock/stock-data")
+                            print(f"service=monitor event=preopen_storage market_free={market.free} "
+                                  f"stock_free={stock.free}", flush=True)
+                        phase = current
+                    next_phase = time.monotonic() + 15 - now.second % 15
                 ready, _, _ = select.select([listener, access], [], [], .2)
                 if listener in ready:
                     serve_request(listener, services, stopping)
@@ -266,7 +330,7 @@ def health():
     statuses = request("status")
     ctp = statuses["collector"].get("watchdog", "0 collector_unavailable")
     print(ctp)
-    checks = [ctp.startswith("1 ")]
+    checks = [ctp.startswith("1 "), statuses["stock"]["state"] == "running"]
     for url in ("http://127.0.0.1:8000/healthz", "http://127.0.0.1:8080/healthz"):
         try:
             with urllib.request.urlopen(url, timeout=.6) as response:
