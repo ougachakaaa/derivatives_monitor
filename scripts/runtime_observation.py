@@ -82,10 +82,12 @@ def quality_results(calendar, ctp, stock, dual, runtime, events, elapsed, identi
             warn.append(product + "_historical_subscription_evidence_unavailable")
     if stock.get("strict_as_of_context_status") == "unavailable":
         unknown.append("strict_as_of_context_unavailable")
-    if "insufficient_source_or_elapsed_session_evidence" in unknown:
-        return ("FAIL" if fail else "UNKNOWN"), sorted(set(fail + unknown + warn))
     for product, item in ctp["products"].items():
         buckets = item["buckets"]
+        if ctp["status"] != "read":
+            continue
+        if item["counts"]["invalid_bar_time"]:
+            fail.append(product + "_invalid_bar_time")
         if buckets["ratio"] is None:
             continue
         if buckets["numerator"] == 0 or (product in ("IF", "IH", "IC", "IM") and buckets["ratio"] < .9):
@@ -94,32 +96,32 @@ def quality_results(calendar, ctp, stock, dual, runtime, events, elapsed, identi
             warn.append(product + "_product_bucket_gaps")
         if any(contract["maximum_missing_us"] for contract in item["futures_contracts"].values()):
             warn.append(product + "_futures_contract_gaps")
-        if item["counts"]["invalid_bar_time"]:
-            fail.append(product + "_invalid_bar_time")
         if item["counts"]["partial_bars"] or item["counts"]["invalid_last_price_callbacks"]:
             warn.append(product + "_partial_or_invalid_price")
-    if ctp["maximum_commit_gap_us"] is not None and ctp["maximum_commit_gap_us"] > 3 * BAR:
+    if ctp["status"] == "read" and (ctp["maximum_commit_gap_us"] or 0) > 3 * BAR:
         fail.append("ctp_commit_gap")
     for window in stock.get("both_source_continuity_inputs", ()):
         if window["expected_requests"]:
             fail.extend("stock_" + reason for reason in window["failure_reasons"])
-    if stock["csv"]["status"] == "mismatch":
-        fail.append("stock_csv_mismatch")
-    elif stock["csv"]["status"] != "matched":
-        warn.append("stock_csv_unavailable")
-    if not stock["stable_symbol_scope"]:
-        warn.append("unstable_or_unobserved_symbol_scope")
-    five = stock["five_valid_batches"]
-    if five["denominator"] and five["numerator"] == 0:
-        fail.append("stock_five_symbol_cross_section_empty")
-    elif five["ratio"] is None or five["ratio"] < 1:
-        warn.append("stock_five_symbol_cross_section_partial")
-    if dual["source_level"]["ratio"] is not None and dual["source_level"]["ratio"] < .8:
-        fail.append("dual_source_overlap_below_contract_floor")
-    if stock.get("expected_requests") and any(
-            not segment["source_level_us"] or segment["maximum_source_level_gap_us"] > 128 * SECOND
-            for segment in dual["segments"] if segment["end_us"] - segment["start_us"] >= 128 * SECOND):
-        fail.append("dual_source_continuity_gap")
+    if stock["status"] == "read":
+        if stock["csv"]["status"] == "mismatch":
+            fail.append("stock_csv_mismatch")
+        elif stock["csv"]["status"] != "matched":
+            warn.append("stock_csv_unavailable")
+        if not stock["stable_symbol_scope"]:
+            warn.append("unstable_or_unobserved_symbol_scope")
+        five = stock["five_valid_batches"]
+        if five["denominator"] and five["numerator"] == 0:
+            fail.append("stock_five_symbol_cross_section_empty")
+        elif five["ratio"] is None or five["ratio"] < 1:
+            warn.append("stock_five_symbol_cross_section_partial")
+    if ctp["status"] == stock["status"] == "read":
+        if dual["source_level"]["ratio"] is not None and dual["source_level"]["ratio"] < .8:
+            fail.append("dual_source_overlap_below_contract_floor")
+        if stock.get("expected_requests") and any(
+                not segment["source_level_us"] or segment["maximum_source_level_gap_us"] > 128 * SECOND
+                for segment in dual["segments"] if segment["end_us"] - segment["start_us"] >= 128 * SECOND):
+            fail.append("dual_source_continuity_gap")
     if any(event["kind"] in ("sampling_gap", "clock_regressed") for event in events):
         warn.append("observer_sampling_gap")
     if runtime["events"]:
@@ -201,9 +203,10 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
     if any(not left <= point <= right for point in as_of):
         raise ValueError("as-of points must be within the requested window")
     active = clip(continuous(calendar, "IF"), left, min(right, cutoff - GRACE))
-    runtime = runtime_report(root / "data", left, right, cutoff, samples_in_window, ctp_run, active)
     ctp, ctp_availability = ctp_report(root / "data", day, calendar, left, right, cutoff,
                                        ctp_run, samples_in_window, windowed)
+    runtime = runtime_report(root / "data", left, right, cutoff, samples_in_window, ctp_run, active,
+                             instrument_incidents=ctp["subscription_issues"])
     stock_windows = stock_periods(day, calendar)
     stock, stock_availability, stock_cross = stock_report(
         root / "stock-data", day, stock_windows, left, right, cutoff, stock_run,
@@ -244,11 +247,6 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
         issues.append("observer_evidence_incomplete")
         if outcome == "PASS":
             outcome = "WARN"
-    complete = (fully_elapsed and not windowed and ctp_run is None and stock_run is None and not as_of
-                and not live_samples and cutoff >= at(day, 16) and not missing and identity["status"] == "PASS"
-                and runtime.get("continuous_history_coverage", {}).get("ratio") == 1
-                and all(report["status"] == "read" for report in (ctp, stock, runtime))
-                and stock.get("strict_as_of_context_status") == "read")
     result = {"schema": REPORT_SCHEMA, "observer_revision": config["revision"], "date": day.strftime("%Y%m%d"),
               "scope": {"kind": "window" if windowed or ctp_run or stock_run or as_of or live_samples else "daily",
                         "project": config["project"], "service": config["service"],
@@ -256,12 +254,11 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
                         "symbols": sorted(config["symbols"]), "interval_seconds": config["interval_seconds"]},
               "identity": identity, "listing_refresh_errors": list(listing_errors.values()),
               "host_evidence_sha256": evidence_digest(samples, events),
-              "reliability_accepted": complete and outcome == "PASS",
               "timezone": "Asia/Shanghai", "window_start": stamp(left), "window_end": stamp(right),
               "sampled_observer_revisions": sorted({row["observer_revision"] for row in samples_in_window}),
               "cutoff": stamp(cutoff), "cutoff_us": cutoff, "ctp_run_filter": ctp_run,
               "stock_run_filter": stock_run, "calendar": calendar, "full_trading_session_elapsed": fully_elapsed,
-              "complete_observation_day": complete, "collection_revisions": versions,
+              "collection_revisions": versions,
               "container_identities": sorted(identities), "observed_source_runs": sources,
               "observation_slots": fraction(len(elapsed_required & sample_slots), len(elapsed_required),
                                             "successful host samples at scheduled slots"),
@@ -276,6 +273,11 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
               "events": events, "ctp": ctp, "stock": stock, "runtime": runtime, "dual": dual,
               "resources": resource_report(samples_in_window, evidence_bytes), "quality": outcome,
               "manual_review": sorted(set(issues))}
+    result["complete_observation_day"] = complete_day(result)
+    if result["quality"] == "PASS" and result["complete_observation_day"] and not persisted_progress(result):
+        result["quality"] = "UNKNOWN"
+        result["manual_review"] = sorted({*result["manual_review"], "source_watermark_unverified"})
+    result["reliability_accepted"] = reliability_accepted(result)
     if live_samples:
         result["m1_timed_recompute"] = live_recompute(root, result["date"], live_samples)
     return result
@@ -288,6 +290,18 @@ def fmt(ratio):
     return f"{n}/{ratio['denominator']}{suffix}"
 
 
+def known(value):
+    return "UNKNOWN" if value is None else value
+
+
+def observed_time(value, *, missing="UNKNOWN"):
+    return missing if value is None else stamp(value)
+
+
+def format_watermark(watermark):
+    return {key: known(value) for key, value in watermark.items()} if watermark is not None else "UNKNOWN"
+
+
 def render_day(report):
     ctp, stock, dual, runtime, resources = (report[k] for k in ("ctp", "stock", "dual", "runtime", "resources"))
     heading = (f"## {report['date']} · {report['quality']}\n\n"
@@ -298,18 +312,23 @@ def render_day(report):
                 f"`{', '.join(report['collection_revisions']) or 'UNKNOWN'}`。\n"
                 f"- CTP Run `{', '.join(ctp['runs']) or 'UNKNOWN'}`。股票 Run "
                 f"`{', '.join(stock['runs']) or 'UNKNOWN'}`。\n"
-                f"- CTP 水位 `{ctp['watermark']}`，股票水位 `{stock['watermark']}`，"
-                f"Runtime 水位 `{runtime.get('snapshot_watermark_us')}`。\n"
+                f"- CTP 水位 `{format_watermark(ctp['watermark'])}`，"
+                f"股票水位 `{format_watermark(stock['watermark'])}`，"
+                f"Runtime 水位 `{observed_time(runtime.get('snapshot_watermark_us'))}`。\n"
                 f"- 调度样本 {fmt(report['observation_slots'])}。状态或恢复事件 {len(report['events'])} 条。\n\n")
     table = ["| 品种 | 有效连续 Bar | 15 秒桶 | 官方公布 | 目标 | 订阅 | 有效 Bar 合约 |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for product, group in ctp["products"].items():
         table.append(f"| {product} | {group['counts']['continuous_valid_bars']} | {fmt(group['buckets'])} | "
-                     f"{group['listing']['published']} | {group['target_contracts']} | "
-                     f"{group['subscribed_contracts']} | {group['continuous_valid_bar_contracts']} |")
-    summary = [f"- CTP 交易阶段计数 `{ctp['phases']}`。最长提交间隔 `{ctp['maximum_commit_gap_us']}` µs。",
-               f"- Runtime {runtime['status']}，{runtime.get('snapshots', 0)} 个整体快照，"
-               f"{len(runtime['events'])} 条状态变化或空洞。"]
+                     f"{known(group['listing']['published'])} | {known(group['target_contracts'])} | "
+                     f"{known(group['subscribed_contracts'])} | {known(group['continuous_valid_bar_contracts'])} |")
+    unavailable = runtime.get("active_session_unavailable_us")
+    active_unavailable = len(unavailable) if unavailable is not None else "UNKNOWN"
+    summary = [f"- CTP {ctp['status']}，交易阶段计数 `{ctp['phases']}`。"
+               f"最长提交间隔 `{known(ctp['maximum_commit_gap_us'])}` µs。",
+               f"- Runtime {runtime['status']}，{known(runtime.get('snapshots'))} 个整体快照，"
+               f"{len(runtime['events'])} 条状态变化或空洞，"
+               f"盘中断线或未登录快照 {active_unavailable}。"]
     for product in ("IF", "IH", "IC", "IM"):
         absent = [(code, val["maximum_missing_us"] // SECOND)
                   for code, val in ctp["products"][product]["futures_contracts"].items() if val["maximum_missing_us"]]
@@ -326,8 +345,9 @@ def render_day(report):
                            ("five_valid_batches", "五标的同批有效率"), ("five_source_minutes", "来源自然分钟齐全率"),
                            ("strict_as_of", "严格 as-of 齐全率")):
             summary.append(f"- 股票{label} {fmt(stock[key])}，{stock[key]['basis']}。")
-        summary.append(f"- 股票有效观测 {stock['valid_observations']}，原始响应行 {stock['raw_response_rows']}，"
-                       f"CSV 对账为 {stock['csv']['status']}。")
+        summary.append(f"- 股票有效观测 {stock['valid_observations']}，原始响应行 {known(stock['raw_response_rows'])}，"
+                       f"CSV 对账为 {stock['csv']['status']}。请求结果 `{stock['outcomes']}`，"
+                       f"HTTP 状态 `{stock['http_statuses']}`。")
     else:
         summary.append(f"- 股票证据 {stock['status']}。")
     summary.extend((f"- 双源同时可用 {fmt(dual['source_level'])}，五标的同时可用 {fmt(dual['five_symbols'])}。"
@@ -343,18 +363,20 @@ def render_day(report):
         summary.append(f"- 日报证据 {selection}。")
     grouped = {}
     for item in ctp["subscription_issues"]:
-        key = (item["product"], item["kind"], item["severity"], item["recovered_us"] is not None)
+        key = (item["product"], item["kind"], item["severity"], item.get("recovered_us") is not None)
         grouped.setdefault(key, []).append(item)
-    for (product, kind, severity, recovered), items in sorted(grouped.items()):
-        first = min(item["first_us"] for item in items)
-        last = max(item["last_us"] for item in items)
+    for (product, kind, severity, _), items in sorted(grouped.items()):
+        first = min((item["first_us"] for item in items if item.get("first_us") is not None), default=None)
+        last = max((item["last_us"] for item in items if item.get("last_us") is not None), default=None)
         phases = sorted({phase for item in items for phase in item["phases"]})
-        recovery = stamp(max(item["recovered_us"] for item in items)) if recovered else "未证实"
+        recovery = observed_time(max((item["recovered_us"] for item in items
+                                      if item.get("recovered_us") is not None), default=None), missing="未证实")
         summary.append(f"- {product} {kind} {severity}，影响 {len({item['contract'] for item in items})} 个合约，"
-                       f"{stamp(first)} 至 {stamp(last)}，时段 {phases}，最后确认恢复 {recovery}。")
+                       f"{observed_time(first)} 至 {observed_time(last)}，时段 {phases}，最后确认恢复 {recovery}。")
     for run, item in runtime.get("active_subscription_failures", {}).items():
-        summary.append(f"- Runtime Run {run} 确认订阅失败自 {stamp(item['first_us'])} 至 {stamp(item['last_us'])}，"
-                       f"最多 {item['peak_contracts']} 个，恢复 {stamp(item['recovered_us']) or '未证实'}。")
+        summary.append(f"- Runtime Run {run} 确认订阅失败自 {observed_time(item.get('first_us'))} 至 "
+                       f"{observed_time(item.get('last_us'))}，最多 {known(item.get('peak_contracts'))} 个，"
+                       f"恢复 {observed_time(item.get('recovered_us'), missing='未证实')}。")
     for product, item in ctp["products"].items():
         listing = item["listing"]
         excluded = item["published_missing_from_targets"]
@@ -367,9 +389,10 @@ def render_day(report):
                            f"Runtime 清单外目标 {len(runtime_extra)} 个，陈旧 {listing['stale']}，"
                            f"来源失败 {bool(listing['source_error'])}。")
     if report["listing_refresh_errors"]:
-        first = min(item["first_us"] for item in report["listing_refresh_errors"])
-        last = max(item["last_us"] for item in report["listing_refresh_errors"])
-        summary.append(f"- 清单来源失败自 {stamp(first)} 至 {stamp(last)}，需核对该日正式清单。")
+        errors = report["listing_refresh_errors"]
+        first = min((item["first_us"] for item in errors if item.get("first_us") is not None), default=None)
+        last = max((item["last_us"] for item in errors if item.get("last_us") is not None), default=None)
+        summary.append(f"- 清单来源失败自 {observed_time(first)} 至 {observed_time(last)}，需核对该日正式清单。")
     if timed := report.get("m1_timed_recompute"):
         summary.append(f"- M1 定时窗复算 {timed['status']}，"
                        f"{fmt(timed['overlap']) if timed.get('overlap') else 'UNKNOWN'}。")
@@ -402,7 +425,7 @@ def persist_report(output, report, markdown):
         digest = hashlib.sha256(data.encode()).hexdigest()
         revision = output / "revisions" / digest
         json_path, md_path = revision.with_suffix(".json"), revision.with_suffix(".md")
-        if not json_path.exists() and not json_path.is_symlink():
+        if not json_path.exists() and not json_path.is_symlink() and not md_path.exists():
             write_atomic(md_path, markdown)
             write_atomic(json_path, data)
             return digest
@@ -428,6 +451,27 @@ def report_readable(report):
     return (report["calendar"]["ctp"] == "CLOSED" and report["calendar"]["stock"] == "closed"
             or (all(report[source]["status"] == "read" for source in ("ctp", "stock", "runtime"))
                 and report["stock"].get("strict_as_of_context_status") != "unavailable"))
+
+
+def complete_day(report):
+    day = parse_day(report["date"])
+    return (report["scope"]["kind"] == "daily" and report["full_trading_session_elapsed"]
+            and report["cutoff_us"] >= at(day, 16) and report["identity"]["status"] == "PASS"
+            and report["observation_slots"]["ratio"] == 1
+            and report["runtime"].get("continuous_history_coverage", {}).get("ratio") == 1
+            and report_readable(report) and report["stock"].get("strict_as_of_context_status") == "read")
+
+
+def persisted_progress(report):
+    market = report["ctp"].get("watermark") or {}
+    stock = report["stock"].get("watermark") or {}
+    return all(type(value) is int and value > 0 for value in (
+        market.get("id"), market.get("committed_us"), stock.get("quote_id"),
+        stock.get("committed_ms"), report["runtime"].get("snapshot_watermark_us")))
+
+
+def reliability_accepted(report):
+    return report["complete_observation_day"] and report["quality"] == "PASS" and persisted_progress(report)
 
 
 def read_json_record(path, digest=None):
@@ -470,15 +514,13 @@ def validate_evidence(config, day, report, cutoff, stage):
             or any(len(identity["runs"][role]) != 1 or len(identity["processes"][role]) != 1
                    for role in ("ctp", "stock"))):
         raise ValueError("report formal identity mismatch")
-    if report["quality"] not in ("PASS", "WARN", "FAIL", "UNKNOWN") or (
-            report["reliability_accepted"] != (report["complete_observation_day"] and report["quality"] == "PASS")):
-        raise ValueError("report quality mismatch")
-    if report["complete_observation_day"] and (identity["status"] != "PASS" or not report_readable(report)
-            or not report["full_trading_session_elapsed"] or captured < at(day, 16)
-            or report["observation_slots"]["ratio"] != 1
-            or report["runtime"]["continuous_history_coverage"]["ratio"] != 1
-            or not report["ctp"]["watermark"]["id"] or report["stock"]["watermark"]["quote_id"] is None):
+    if report["complete_observation_day"] != complete_day(report):
         raise ValueError("report complete day is unsupported")
+    if (report["quality"] not in ("PASS", "WARN", "FAIL", "UNKNOWN")
+            or report["reliability_accepted"] != reliability_accepted(report)
+            or report["complete_observation_day"] and report["quality"] == "PASS"
+            and not persisted_progress(report)):
+        raise ValueError("report quality mismatch")
     for source, key, field, scale in (
             ("ctp", "watermark", "committed_us", 1), ("stock", "watermark", "committed_ms", 1000),
             ("runtime", None, "snapshot_watermark_us", 1)):
@@ -487,9 +529,11 @@ def validate_evidence(config, day, report, cutoff, stage):
         if value is not None and (type(value) is not int or not 0 <= value * scale <= captured):
             raise ValueError("source watermark outside cutoff")
         if report[source]["status"] == "read" and key is not None:
-            mark_id = data.get("id" if source == "ctp" else "batch_id")
-            if mark_id is not None and (type(mark_id) is not int or mark_id < 0):
-                raise ValueError("invalid source watermark")
+            fields = ("id",) if source == "ctp" else ("batch_id", "completed_batch_id", "quote_id")
+            for field in fields:
+                mark_id = data.get(field)
+                if mark_id is not None and (type(mark_id) is not int or mark_id < 0):
+                    raise ValueError("invalid source watermark")
     samples, events, _ = evidence_for(config, day, captured)
     if report["host_evidence_sha256"] != evidence_digest(samples, events):
         raise ValueError("original observation evidence changed or unavailable")
@@ -506,6 +550,7 @@ def history(config, day, cutoff):
     output = report_directory(config["state"], day)
     reports, errors = [], []
     for path in sorted((output / "history").glob("*.json")):
+        publication = None
         try:
             if not is_digest(path.stem):
                 raise ValueError("invalid publication record name")
@@ -514,32 +559,43 @@ def history(config, day, cutoff):
             digest = entry["revision"]
             if stage not in ("close", "review") or not is_digest(digest):
                 raise ValueError("invalid publication stage or revision")
-            if type(entry["cutoff_us"]) is not int or type(entry["attempted_us"]) is not int:
-                raise ValueError("invalid publication times")
+            if (type(entry["cutoff_us"]) is not int or type(entry["attempted_us"]) is not int
+                    or not stage_cutoff(day, stage) <= entry["cutoff_us"] <= entry["attempted_us"]
+                    or type(entry["readable"]) is not bool):
+                raise ValueError("invalid publication times or readability")
             if entry["cutoff_us"] > cutoff:
                 continue
+            publication = entry
             report = read_json_record(output / "revisions" / (digest + ".json"), digest)
             validate_evidence(config, day, report, cutoff, stage)
-            if (entry["cutoff_us"] != report["cutoff_us"] or entry["readable"] != report_readable(report)
-                    or entry["attempted_us"] < entry["cutoff_us"]):
+            if entry["cutoff_us"] != report["cutoff_us"] or entry["readable"] != report_readable(report):
                 raise ValueError("publication record does not match report")
             reports.append((entry, report))
         except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-            errors.append({"publication": path.name, "reason": str(error)})
+            issue = {"publication": path.name, "reason": str(error)}
+            if publication is not None:
+                issue["unverified_revision"] = publication
+            else:
+                issue["unverified_journal"] = True
+            errors.append(issue)
     for stage in ("close", "review"):
         path = output / (stage + ".json")
         if not path.exists() and not path.is_symlink():
             continue
+        issue = {"publication": path.name}
         try:
             pointer = read_json_record(path)
             if pointer["stage"] != stage or not is_digest(pointer["revision"]):
                 raise ValueError("invalid stage pointer")
-            if type(pointer["cutoff_us"]) is not int:
-                raise ValueError("invalid pointer cutoff")
+            if (type(pointer["cutoff_us"]) is not int or type(pointer["attempted_us"]) is not int
+                    or not stage_cutoff(day, stage) <= pointer["cutoff_us"] <= pointer["attempted_us"]):
+                raise ValueError("invalid pointer times")
             if pointer["cutoff_us"] <= cutoff and not any(pointer == entry for entry, _ in reports):
+                if not any(entry["stage"] == stage for entry, _ in reports):
+                    issue["unverified_revision"] = pointer
                 raise ValueError("stage pointer has no verified publication")
         except (OSError, ValueError, KeyError, TypeError) as error:
-            errors.append({"publication": path.name, "reason": str(error)})
+            errors.append({**issue, "reason": str(error)})
     return reports, errors
 
 
@@ -560,7 +616,7 @@ def publish_day(config, report, stage, attempted_us):
     state = config["state"]
     output = report_directory(state, day)
     with lock(state, ".publish-lock"):
-        past, _ = history(config, day, max(attempted_us, report["cutoff_us"]))
+        past, errors = history(config, day, attempted_us)
         previous, old = latest_readable(past)
         existing, _ = latest_readable(past, stage)
         report = {**report, "publication": {"stage": stage}}
@@ -568,12 +624,16 @@ def publish_day(config, report, stage, attempted_us):
         markdown = render_day(report)
         digest = persist_report(output, report, markdown)
         readable = report_readable(report)
-        if readable and existing and existing["revision"] == digest:
+        if (readable and existing and existing["revision"] == digest
+                and not any(evidence_after(existing, past, errors))):
             write_stage_pointer(output, stage, existing, markdown)
             return digest
         entry = {"revision": digest, "stage": stage, "cutoff_us": report["cutoff_us"],
                  "attempted_us": attempted_us, "readable": readable,
                  "previous_revision": previous["revision"] if previous else None}
+        if readable and (revalidated := sorted({error["publication"] for error in errors
+                                                if error.get("unverified_journal")})):
+            entry["revalidated_publications"] = revalidated
         if old:
             entry["changes"] = {key: {"before": old[source].get(field), "after": report[source].get(field)}
                                 for key, source, field in (
@@ -597,33 +657,53 @@ def write_stage_pointer(output, stage, entry, markdown):
     write_atomic(pointer, encode(entry))
 
 
+def evidence_after(selected, records, errors):
+    """Return unresolved evidence that can supersede the selected readable report."""
+    revalidated = selected.get("revalidated_publications", ()) if selected else ()
+    newer = []
+    for error in errors:
+        if entry := error.get("unverified_revision"):
+            if selected is None or rank(entry) >= rank(selected):
+                newer.append(error)
+        elif error.get("unverified_journal") and error["publication"] not in revalidated:
+            newer.append(error)
+    failures = [(entry, report) for entry, report in records
+                if not entry["readable"] and report["quality"] == "FAIL"
+                and (selected is None or rank(entry) >= rank(selected))]
+    return newer, failures
+
+
 def summarize_day(config, day, cutoff):
     records, errors = history(config, day, cutoff)
-    selected, report = latest_readable(records)
-    latest_entry, latest_report = max(records, key=lambda pair: (pair[0]["attempted_us"], rank(pair[0])),
-                                      default=(None, None))
-    if selected is None:
-        report = make_report(config, day, cutoff)
-    else:
-        report = dict(report)
+    selected, historical = latest_readable(records)
+    _, latest_report = max(records, key=lambda pair: rank(pair[0]), default=(None, None))
+    last_entry, last_report = max(records, key=lambda pair: (pair[0]["attempted_us"], rank(pair[0])),
+                                  default=(None, None))
+    unverified, failures = evidence_after(selected, records, errors)
+    failure, failed_report = max(failures, key=lambda pair: rank(pair[0]), default=(None, None))
+    basis = historical or failed_report or latest_report
+    report = dict(basis) if basis is not None else make_report(config, day, cutoff)
     legacy = report_directory(config["state"], day).parent
-    current = {"status": "not_recomputed"} if selected else {
+    current = {"status": "not_recomputed"} if last_entry else {
         "status": "read" if report_readable(report) else "unavailable",
         "sources": source_read_states(report)}
-    if latest_entry:
-        current["last_attempt"] = {**latest_entry, "sources": source_read_states(latest_report),
-                                   "quality": latest_report["quality"]}
-    unresolved = {key: details for entry, candidate in records
-                  if selected and not entry["readable"] and entry["attempted_us"] >= selected["attempted_us"]
-                  and entry["cutoff_us"] >= selected["cutoff_us"]
-                  for key, details in candidate["identity"]["conflicts"].items()}
-    if unresolved:
-        current["unresolved_conflicts"] = unresolved
+    if last_entry:
+        current["last_attempt"] = {**last_entry, "sources": source_read_states(last_report),
+                                   "quality": last_report["quality"]}
+    if failure or unverified:
         current["selected_quality"] = report["quality"]
         report["complete_observation_day"] = False
         report["reliability_accepted"] = False
-        report["quality"] = "FAIL"
-        report["manual_review"] = sorted(set(report["manual_review"]) | set(unresolved))
+        issues = set(report["manual_review"])
+        if failure:
+            current["confirmed_failure"] = failure
+            current["unresolved_conflicts"] = failed_report["identity"]["conflicts"]
+            issues.update(failed_report["manual_review"])
+        if unverified:
+            current["unverified_newer_revisions"] = unverified
+            issues.add("newer_report_revision_unverified")
+        report["quality"] = "FAIL" if failure or report["quality"] == "FAIL" else "UNKNOWN"
+        report["manual_review"] = sorted(issues)
     report["historical_evidence"] = {
         "selected": selected, "current_read": current, "validation_errors": errors,
         "legacy_reports_require_revalidation": any((legacy / (stage + ".json")).exists()
@@ -722,10 +802,17 @@ def summaries(config, first, last, cutoff):
 
 
 def reconcile(config, day, stage, cutoff, now, *, skip_completed=False):
-    records, _ = history(config, day, now)
-    if skip_completed and any(entry["stage"] == stage and entry["cutoff_us"] >= cutoff
-                              and entry["readable"] for entry, _ in records):
-        return
+    if skip_completed:
+        records, errors = history(config, day, now)
+        existing, _ = latest_readable(records, stage)
+        unverified, failures = evidence_after(existing, records, errors)
+        unresolved = [item["unverified_revision"] for item in unverified if "unverified_revision" in item]
+        unresolved.extend(entry for entry, _ in failures)
+        retries = [entry["cutoff_us"] for entry in unresolved if entry["stage"] == stage]
+        cutoff = max([cutoff, *retries])
+        if (existing and existing["cutoff_us"] >= cutoff and not retries
+                and not any(item.get("unverified_journal") for item in unverified)):
+            return
     report = make_report(config, day, cutoff)
     digest = publish_day(config, report, stage, now)
     print(f"{day} {stage} {report['quality']} {digest}", flush=True)
@@ -734,12 +821,37 @@ def reconcile(config, day, stage, cutoff, now, *, skip_completed=False):
 def auto(config, now):
     state, today = config["state"], now.date()
     yesterday = today - timedelta(days=1)
-    scheduled = [(yesterday, "close"), (yesterday, "review"), (today, "close")]
+    attempted_us = us(now)
+    jobs = state / "report-jobs"
+    pending = jobs / "pending"
+    scheduled = {(yesterday, "close"), (yesterday, "review"), (today, "close")}
+    failed = False
     with lock(state, ".report-lock"):
-        for day, stage in scheduled:
+        for path in pending.glob("*.json"):
+            if match := re.fullmatch(r"([0-9]{8})-(close|review)", path.stem):
+                scheduled.add((parse_day(match[1]), match[2]))
+        for day, stage in sorted(scheduled):
             cutoff = stage_cutoff(day, stage)
-            if cutoff <= us(now):
-                reconcile(config, day, stage, cutoff, us(now), skip_completed=True)
+            if cutoff > attempted_us:
+                continue
+            marker = pending / f"{day:%Y%m%d}-{stage}.json"
+            try:
+                reconcile(config, day, stage, cutoff, attempted_us, skip_completed=True)
+                marker.unlink(missing_ok=True)
+            except Exception as error:
+                failed = True
+                record = {"date": day.strftime("%Y%m%d"), "stage": stage, "scheduled_cutoff_us": cutoff,
+                          "attempted_us": attempted_us, "error_type": type(error).__name__,
+                          "reason": " ".join(str(error).split())[:500]}
+                print(f"observation report job: {encode(record).strip()}", file=sys.stderr, flush=True)
+                try:
+                    write_atomic(marker, encode(record))
+                    journal = encode(record)
+                    digest = hashlib.sha256(journal.encode()).hexdigest()
+                    write_atomic(jobs / "errors" / f"{digest}.json", journal)
+                except OSError as journal_error:
+                    print(f"observation report job journal: {journal_error}", file=sys.stderr, flush=True)
+    return int(failed)
 
 
 def parse_stamp(raw):
@@ -790,8 +902,7 @@ def main():
                 print(json.dumps(result))
             return 0
         if args.command == "auto":
-            auto(config, now)
-            return 0
+            return auto(config, now)
         cutoff = args.cutoff if args.cutoff is not None else us(now)
         if cutoff > us(now):
             parser.error("cutoff must not be in the future")
@@ -819,6 +930,7 @@ def main():
                         f"完整观察日 {report['complete_days']}，当前连续 {report['current_consecutive_complete_days']}，"
                         f"最长连续 {report['longest_consecutive_complete_days']}。\n"
                         f"可靠性通过 {report['reliability_accepted_days']}，"
+                        f"当前连续 {report['current_consecutive_reliability_days']}，"
                         f"最长连续 {report['longest_consecutive_reliability_days']}。\n"
                         f"交易日质量 {report['open_day_quality']}。\n\n"
                         f"容量估算 `{report['capacity']}`。\n\n" +

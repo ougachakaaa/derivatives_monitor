@@ -7,16 +7,18 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from data_provider.market_calendar import ZONE
 from data_provider.tests.runtime_fixture import create_runtime_schema
-from scripts.observation_audit import BAR, SECOND, at, calendar_day, ctp_report, expected_buckets, runtime_report
+from scripts.observation_audit import (BAR, SECOND, at, calendar_day, ctp_report, expected_buckets,
+                                       runtime_report, subscription_issues)
 from scripts.observation_host import append, gap_event, observe, read_records, schedule, target_container
-from scripts.runtime_observation import (auto, make_report, partial_projection, publish_day, render_day,
-                                         stamp, summaries)
+from scripts.runtime_observation import (auto, main, make_report, partial_projection, publish_day,
+                                         render_day, stamp, summaries)
 from stock_collector.store import DayStore
 
 DAY = date(2026, 12, 31)
@@ -317,7 +319,7 @@ class ObservationTest(unittest.TestCase):
                             "processes": {"collector": {"pid": 9, "started_us": self.process_started, "state": "running"},
                                           "stock": {"pid": 11, "started_us": self.process_started, "state": "running"}},
                             "ctp": {"run_id": ctp_run, "heartbeat_current": True, "heartbeat_us": slot,
-                                    "connected": live, "logged_in": live, "trading_day": day_id},
+                                    "connected": live, "logged_in": live, "trading_day": day_id, "connections": 1},
                             "stock": {"run_id": stock_run, "heartbeat_current": True, "heartbeat_ms": slot // 1000},
                             "watermarks": {}})
             if boundary or subscription and slot in (at(day, 10), at(day, 10, 1)):
@@ -506,11 +508,16 @@ class ObservationTest(unittest.TestCase):
             self.assertTrue(report["complete_observation_day"])
             self.assertIn("MO subscription_failed FAIL", render_day(report))
             self.assertEqual(report["ctp"]["products"]["MO"]["listing"]["independent_full_listing"], "UNKNOWN")
-            self.full_host(DAY, subscription=lambda slot: "pending" if slot < at(DAY, 10, 2) else None)
+            self.full_host(DAY, subscription=lambda slot: {at(DAY, 10): "failed",
+                                                           at(DAY, 10, 1): "pending"}.get(slot))
             recovered = make_report(self.config, DAY, at(DAY, 16))
             self.assertEqual(recovered["quality"], "WARN")
             self.assertIn("MO_subscription_pending", recovered["manual_review"])
-            self.assertTrue(recovered["ctp"]["subscription_issues"][0]["recovered_us"])
+            self.assertIn("MO_subscription_failed", recovered["manual_review"])
+            self.assertEqual(len(recovered["ctp"]["subscription_issues"]), 2)
+            self.assertTrue(all(item["recovered_us"] for item in recovered["ctp"]["subscription_issues"]))
+            self.assertIn("MO subscription_failed WARN", render_day(recovered))
+            self.assertIn("MO subscription_pending WARN", render_day(recovered))
             with closing(sqlite3.connect(self.data / "collector-runtime.sqlite")) as runtime, runtime:
                 runtime.execute("UPDATE runtime_snapshots SET subscribed_count=6,subscription_failed=1 "
                                 "WHERE interval_start_us=?", (at(DAY, 10),))
@@ -518,10 +525,279 @@ class ObservationTest(unittest.TestCase):
             self.assertIn("runtime_confirmed_subscription_failures", recovered["manual_review"])
             self.assertEqual(recovered["runtime"]["active_subscription_failures"][RUN]["peak_contracts"], 1)
             publish_day(self.config, recovered, "close", at(DAY, 16))
+            with closing(sqlite3.connect(self.data / "collector-runtime.sqlite")) as runtime, runtime:
+                runtime.execute("UPDATE runtime_snapshots SET subscribed_count=6 WHERE interval_start_us>?", (at(DAY, 10),))
+            aggregate_unresolved = make_report(self.config, DAY, at(DAY, 16))
+            self.assertEqual(aggregate_unresolved["quality"], "FAIL")
+            self.assertIsNone(aggregate_unresolved["runtime"]["active_subscription_failures"][RUN]["recovered_us"])
+            self.assertIn("恢复 未证实", render_day(aggregate_unresolved))
         cross = summaries(self.config, DAY, DAY, at(DAY, 16))
         self.assertEqual(cross["open_day_quality"], {"WARN": 1})
         self.assertEqual(cross["complete_days"], 1)
         self.assertEqual(cross["reliability_accepted_days"], 0)
+
+    def test_cross_day_rejects_new_failure_or_unverified_review_and_recovers(self):
+        self.formal_lock()
+        days = [date(2026, 12, 30), DAY, date(2027, 1, 4)]
+        cutoff = at(days[-1], 16)
+        for day in days:
+            with closing(self.full_day(day)):
+                publish_day(self.config, make_report(self.config, day, at(day, 16)), "close", at(day, 16))
+        folder = self.config["state"] / "reports/20261231/v2"
+        oldest = json.loads((folder / "close.json").read_text())["revision"]
+        review = at(date(2027, 1, 1), 8, 40)
+
+        def check(quality, accepted, longest):
+            result = summaries(self.config, days[0], days[-1], cutoff)
+            day = next(report for report in result["days"] if report["date"] == DAY_ID)
+            self.assertEqual(day["quality"], quality)
+            self.assertEqual(day["reliability_accepted"], accepted)
+            self.assertEqual(result["longest_consecutive_reliability_days"], longest)
+            self.assertEqual(result["reliability_accepted_days"], 3 if accepted else 2)
+            self.assertIn(f"## {DAY_ID} · {quality}", render_day(day))
+            self.assertIn(f"可靠性通过 {accepted}", render_day(day))
+            return day
+
+        check("PASS", True, 3)
+        unavailable = make_report(self.config, DAY, review)
+        self.assertEqual(unavailable["ctp"]["status"], "unavailable")
+        publish_day(self.config, unavailable, "review", review)
+        fallback = check("PASS", True, 3)
+        self.assertEqual(fallback["historical_evidence"]["current_read"]["last_attempt"]["quality"], "UNKNOWN")
+
+        with closing(sqlite3.connect(self.data / "collector-runtime.sqlite")) as db, db:
+            db.execute("UPDATE runtime_snapshots SET connected=0,logged_in=0 WHERE interval_start_us=?",
+                       (at(DAY, 10),))
+        known_failure = make_report(self.config, DAY, review + SECOND)
+        self.assertEqual(known_failure["ctp"]["status"], "unavailable")
+        self.assertIn("ctp_session_unavailable_in_trading", known_failure["manual_review"])
+        unreadable = publish_day(self.config, known_failure, "review", review + SECOND)
+        fallback = check("FAIL", False, 1)
+        self.assertEqual(fallback["historical_evidence"]["selected"]["revision"], oldest)
+        self.assertEqual(fallback["historical_evidence"]["current_read"]["confirmed_failure"]["revision"], unreadable)
+
+        with closing(sqlite3.connect(self.data / "collector-runtime.sqlite")) as db, db:
+            db.execute("UPDATE runtime_snapshots SET connected=1,logged_in=1 WHERE interval_start_us=?",
+                       (at(DAY, 10),))
+        with closing(sqlite3.connect(self.data / "20261231.sqlite")) as db:
+            with db:
+                db.execute("UPDATE market_bars SET first_received_us=last_received_us+1 WHERE id=1")
+            failure = make_report(self.config, DAY, review + 2 * SECOND)
+            self.assertIn("IF_invalid_bar_time", failure["manual_review"])
+            digest = publish_day(self.config, failure, "review", review + 2 * SECOND)
+            check("FAIL", False, 1)
+            revision = folder / "revisions" / (digest + ".json")
+            exact_bytes = revision.read_bytes()
+            revision.write_bytes(exact_bytes + b" ")
+            # The independently verified unavailable-market failure still applies.
+            check("FAIL", False, 1)
+            # Corrupt only the newer report in a query where the close was the last otherwise usable evidence.
+            older_failure = folder / "revisions" / (unreadable + ".json")
+            older_failure_bytes = older_failure.read_bytes()
+            older_failure.unlink()
+            corrupt = check("UNKNOWN", False, 1)
+            self.assertEqual(corrupt["historical_evidence"]["selected"]["revision"], oldest)
+            self.assertIn("newer_report_revision_unverified", corrupt["manual_review"])
+            revision.unlink()
+            check("UNKNOWN", False, 1)
+            (folder / "review.json").write_text('{"revision":"invalid pointer"}')
+            older_failure.write_bytes(older_failure_bytes)
+            revision.write_bytes(exact_bytes)
+            self.assertTrue(check("FAIL", False, 1)["historical_evidence"]["validation_errors"])
+            with db:
+                db.execute("UPDATE market_bars SET first_received_us=last_received_us WHERE id=1")
+            recovered = publish_day(self.config, make_report(self.config, DAY, review + 3 * SECOND),
+                                    "review", review + 3 * SECOND)
+        self.assertEqual(check("PASS", True, 3)["historical_evidence"]["selected"]["revision"], recovered)
+        # Breaking the stage pointer alone leaves the verified repair eligible.
+        (folder / "review.json").write_text('{"revision":"invalid pointer"}')
+        self.assertTrue(check("PASS", True, 3)["historical_evidence"]["validation_errors"])
+
+    def test_damaged_newest_review_does_not_promote_old_close_in_cli_summary(self):
+        self.formal_lock()
+        now = at(DAY + timedelta(days=1), 8, 40)
+        close_at = at(DAY, 16)
+        state = self.config["state"]
+        with closing(self.full_day(DAY)) as market:
+            old = publish_day(self.config, make_report(self.config, DAY, close_at), "close", close_at)
+            with market:
+                market.execute("UPDATE market_bars SET first_received_us=last_received_us+1 WHERE id=1")
+            digest = publish_day(self.config, make_report(self.config, DAY, now), "review", now)
+            path = state / f"reports/20261231/v2/revisions/{digest}.json"
+            path.write_bytes(path.read_bytes() + b" ")
+            config_path = state / "config.json"
+            config_path.write_text(json.dumps(self.config, default=str))
+            output = state / "manual" / "regression"
+            args = ["observation", "--config", str(config_path), "summary", "--from", DAY_ID,
+                    "--to", DAY_ID, "--cutoff", stamp(now), "--output", str(output)]
+            with (patch.object(sys, "argv", args),
+                  patch("scripts.runtime_observation.datetime", wraps=datetime) as clock):
+                clock.now.return_value = datetime.fromisoformat(stamp(now))
+                self.assertEqual(main(), 0)
+            report = json.loads(output.with_suffix(".json").read_text())
+            self.assertEqual(report["reliability_accepted_days"], 0)
+            self.assertEqual(report["current_consecutive_reliability_days"], 0)
+            self.assertEqual(report["open_day_quality"], {"UNKNOWN": 1})
+            evidence = report["days"][0]["historical_evidence"]
+            self.assertEqual(evidence["selected"]["revision"], old)
+            self.assertIn("fingerprint mismatch", str(evidence["validation_errors"]))
+            markdown = output.with_suffix(".md").read_text()
+            self.assertIn("## 20261231 · UNKNOWN", markdown)
+            self.assertIn("可靠性通过 0，当前连续 0，最长连续 0", markdown)
+            path.unlink()
+            missing = summaries(self.config, DAY, DAY, now)
+            self.assertEqual(missing["open_day_quality"], {"UNKNOWN": 1})
+            with market:
+                market.execute("UPDATE market_bars SET first_received_us=last_received_us WHERE id=1")
+            cutoff = now + SECOND
+            digest = publish_day(self.config, make_report(self.config, DAY, cutoff), "review", cutoff)
+            restored = summaries(self.config, DAY, DAY, cutoff)
+            self.assertEqual(restored["reliability_accepted_days"], 1)
+            self.assertEqual(restored["days"][0]["historical_evidence"]["selected"]["revision"], digest)
+            self.assertFalse(path.exists())
+
+    def test_failed_days_are_rendered_published_and_scheduled_with_empty_sources(self):
+        cases = [
+            ("permission_denied", 403, "stock_authorization_denied"),
+            ("invalid_credentials", 401, "stock_authorization_denied"),
+            ("timeout", None, "stock_valid_batch_ratio"),
+            ("all_invalid", 200, "stock_valid_batch_ratio"),
+            ("empty_stock", None, "stock_request_cadence"),
+            ("no_market_bars", None, "IF_product_bucket_coverage"),
+            ("market_unavailable", None, "insufficient_source_or_elapsed_session_evidence"),
+            ("stock_unavailable", None, "insufficient_source_or_elapsed_session_evidence"),
+            ("runtime_failed", None, "runtime_confirmed_subscription_failures"),
+        ]
+        at_close = at(DAY, 16)
+        for outcome, http, reason in cases:
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                self.formal_lock()
+                self.full_runtime(DAY)
+                self.full_host(DAY)
+                with closing(self.full_market(DAY)) as market:
+                    if outcome == "no_market_bars":
+                        with market:
+                            market.execute("DELETE FROM market_bars")
+                    if outcome in ("no_market_bars", "market_unavailable", "stock_unavailable", "runtime_failed"):
+                        self.full_stock(DAY)
+                    else:
+                        with closing(DayStore(self.stock / "20261231.sqlite")) as store:
+                            for minute in range(227 if outcome in ("timeout", "all_invalid") else
+                                                0 if outcome == "empty_stock" else 1):
+                                request = (at(DAY, 9, 30) + minute * 60 * SECOND if minute < 120 else
+                                           at(DAY, 13) + (minute - 120) * 60 * SECOND) // 1000
+                                batch = store.reserve(SOURCE_RUN, SYMBOLS, request, 60_000)
+                                if outcome == "all_invalid":
+                                    quotes = [{"symbol": code, "region": "CN", "timestamp": request,
+                                               "last_price": -1.0} for code in SYMBOLS]
+                                    store.finish(batch, request + 100, lambda: request + 500, SYMBOLS, quotes, 60_000)
+                                else:
+                                    store.finish(batch, request + 100, lambda: request + 500, SYMBOLS, [], 60_000,
+                                                 outcome=outcome, http_status=http)
+                    if outcome == "runtime_failed":
+                        with closing(sqlite3.connect(self.data / "collector-runtime.sqlite")) as runtime, runtime:
+                            runtime.execute("UPDATE runtime_snapshots SET subscription_failed=1,subscribed_count=6")
+                    if outcome == "market_unavailable":
+                        market.close()  # The independent writer lock still prevents unsafe fallback.
+                    if outcome == "stock_unavailable":
+                        (self.stock / "20261231.sqlite").write_text("TEST DOUBLE unavailable SQLite")
+                    report = make_report(self.config, DAY, at_close)
+                    expected = "UNKNOWN" if outcome.endswith("_unavailable") else "FAIL"
+                    self.assertEqual(report["quality"], expected)
+                    self.assertIn(reason, report["manual_review"])
+                    if http in (401, 403):
+                        self.assertTrue(report["complete_observation_day"])
+                        self.assertIsNone(report["stock"]["watermark"]["quote_id"])
+                    if outcome == "no_market_bars":
+                        self.assertEqual(report["ctp"]["watermark"]["id"], 0)
+                        self.assertIsNone(report["ctp"]["watermark"]["committed_us"])
+                    markdown = render_day(report)
+                    self.assertIn(reason, markdown)
+                    if outcome == "runtime_failed":
+                        self.assertIn("恢复 未证实", markdown)
+                    digest = publish_day(self.config, report, "close", at_close)
+                    output = self.config["state"] / "reports/20261231/v2"
+                    revision = output / "revisions" / digest
+                    self.assertEqual(json.loads(revision.with_suffix(".json").read_text())["quality"], expected)
+                    self.assertEqual(revision.with_suffix(".md").read_text(), markdown)
+                    next_review = at(DAY + timedelta(days=1), 8, 40)
+                    self.assertEqual(auto(self.config, datetime.fromisoformat(stamp(next_review))), 0)
+                    result = summaries(self.config, DAY, DAY, next_review)
+                    self.assertEqual(result["days"][0]["quality"], expected)
+                    self.assertEqual(result["reliability_accepted_days"], 0)
+                    reviewed = result["days"][0]["historical_evidence"]["current_read"]["last_attempt"]
+                    self.assertEqual((reviewed["stage"], reviewed["quality"]), ("review", expected))
+
+    def test_auto_isolates_and_persists_job_exception_and_retries_past_next_day(self):
+        self.formal_lock()
+        today = date(2027, 1, 4)
+        now = datetime.fromisoformat(stamp(at(today, 16)))
+        with closing(self.full_day(today)):
+            def fail_review(config, report, stage, attempted_us):
+                if stage == "review" and report["date"] == "20270103":
+                    raise ValueError("TEST DOUBLE publish error")
+                return publish_day(config, report, stage, attempted_us)
+
+            state = self.config["state"]
+            config_path = state / "config.json"
+            config_path.write_text(json.dumps(self.config, default=str))
+            with (patch.object(sys, "argv", ["observation", "--config", str(config_path), "auto"]),
+                  patch("scripts.runtime_observation.datetime", wraps=datetime) as clock,
+                  patch("scripts.runtime_observation.publish_day", side_effect=fail_review)):
+                clock.now.return_value = now
+                self.assertEqual(main(), 1)
+            pending = state / "report-jobs/pending/20270103-review.json"
+            self.assertEqual(json.loads(pending.read_text())["error_type"], "ValueError")
+            self.assertEqual(len(list((state / "report-jobs/errors").glob("*.json"))), 1)
+            self.assertTrue((state / "reports/20270103/v2/close.json").exists())
+            self.assertEqual(summaries(self.config, today, today, at(today, 16))["open_day_quality"], {"PASS": 1})
+            self.assertEqual(auto(self.config, now + timedelta(days=1)), 0)
+            self.assertFalse(pending.exists())
+            self.assertTrue((state / "reports/20270103/v2/review.json").exists())
+            self.assertEqual(len(list((state / "report-jobs/errors").glob("*.json"))), 1)
+
+    def test_subscription_retry_states_and_connection_boundaries(self):
+        calendar = calendar_day(DAY)
+        code = CODES[-1]
+        other = "MO2701-P-7000"
+
+        def sample(minute, state, *, contract=code, run=RUN, connection=1, logged_in=True, hour=10):
+            return {"ctp": {"run_id": run, "connections": connection, "heartbeat_us": at(DAY, hour, minute),
+                            "connected": logged_in, "logged_in": logged_in},
+                    "instruments": {contract: [state]} if state is not None else {}}
+
+        for states in (["failed"], ["failed", "pending"], ["pending", "failed", "pending"],
+                       ["failed", "pending", "failed", "not_sent"]):
+            with self.subTest(states=states):
+                records = [sample(minute, state) for minute, state in enumerate([*states, "subscribed"])]
+                issues = subscription_issues(records, {}, calendar)
+                self.assertEqual([item["kind"] for item in issues], ["subscription_" + state for state in states])
+                self.assertTrue(all(item["recovered_us"] == at(DAY, 10, len(states))
+                                    and item["severity"] == "WARN" for item in issues))
+
+        for next_sample in (sample(1, "subscribed", run=SECOND_RUN),
+                            sample(1, "subscribed", contract=other),
+                            sample(1, "subscribed", connection=2),
+                            sample(1, "pending")):
+            with self.subTest(next_sample=next_sample):
+                issues = subscription_issues([sample(0, "failed"), next_sample], {}, calendar)
+                self.assertEqual((issues[0]["severity"], issues[0]["recovered_us"]), ("FAIL", None))
+        reconnect = [sample(0, "failed"), sample(1, None, logged_in=False),
+                     sample(2, "pending", connection=2), sample(3, "subscribed", connection=2)]
+        issues = subscription_issues(reconnect, {}, calendar)
+        self.assertEqual([(item["connection"], item["recovered_us"]) for item in issues],
+                         [(1, None), (2, at(DAY, 10, 3))])
+        historical = [sample(0, "failed", connection=None), sample(1, "subscribed", connection=None)]
+        self.assertIsNone(subscription_issues(historical, {}, calendar)[0]["recovered_us"])
+        closed = [sample(0, "failed", hour=12), sample(1, None, hour=12, logged_in=False)]
+        self.assertEqual([item["severity"] for item in subscription_issues(closed, {}, calendar)], ["WARN"])
+        omitted = subscription_issues([sample(0, None)], {RUN: {"MO": {code}}}, calendar)
+        self.assertEqual((omitted[0]["kind"], omitted[0]["severity"]), ("target_omitted", "FAIL"))
+        waiting = subscription_issues([sample(0, "not_sent"), sample(1, "pending")], {}, calendar)
+        self.assertEqual(waiting[-1]["severity"], "FAIL")
+        # A confirmed subscription has no implied quote callback.
+        self.assertEqual(subscription_issues([sample(0, "subscribed")], {}, calendar), [])
 
     def test_strict_as_of_context_and_window_local_statistics(self):
         store = DayStore(self.stock / "20261231.sqlite")

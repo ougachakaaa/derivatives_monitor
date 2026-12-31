@@ -115,64 +115,74 @@ def record_run_span(spans, run_id, first, last):
     span["count"] += 1
 
 
-def subscription_issues(samples, targets, calendar):
+def subscription_issues(samples, targets_by_run, calendar):
     incidents = []
-    opened = {}
-    previous_run = None
-    for sample in samples:
+    opened, waiting_since = {}, {}
+    known_targets = defaultdict(lambda: defaultdict(set))
+    previous_connection = None
+    for sample in sorted(samples, key=lambda row: row["ctp"]["heartbeat_us"]):
         ctp = sample["ctp"]
         now = ctp["heartbeat_us"]
         run = ctp["run_id"]
-        if run != previous_run:
+        connection = (run, ctp.get("connections"))
+        logged_in = ctp.get("logged_in") and ctp.get("connected")
+        if not logged_in or previous_connection != connection:
             opened.clear()
-            previous_run = run
-        instruments = sample["instruments"]
-        for product, codes in targets.items():
-            session = next(((a, phase) for a, b, phase in calendar["products"][product] if a <= now < b), None)
+            waiting_since.clear()
+        previous_connection = connection if logged_in else None
+        instruments = sample.get("instruments")
+        if not logged_in or instruments is None:
+            continue
+        for code in instruments:
+            if (match := match_id(code)) and match[1] in calendar["products"]:
+                known_targets[run][match[1]].add(code)
+        for product, periods in calendar["products"].items():
+            session = next(((a, phase) for a, b, phase in periods if a <= now < b), None)
             phase = session[1] if session else sample.get("phase", "closed")
-            trading = session and ctp.get("logged_in") and ctp.get("connected")
-            product_codes = {code for code in instruments if (match := match_id(code)) and match[1] == product}
-            for code in codes | product_codes:
+            targets = known_targets[run][product] | targets_by_run.get(run, {}).get(product, set())
+            for code in sorted(targets):
                 state = instruments.get(code, [None])[0]
-                kind = ("target_omitted" if state is None else "subscription_failed" if state == "failed"
-                        else "subscription_pending" if state in ("pending", "not_sent") else None)
+                kind = {None: "target_omitted", "failed": "subscription_failed",
+                        "pending": "subscription_pending", "not_sent": "subscription_not_sent"}.get(state)
                 key = (product, code)
-                old = opened.get(key)
-                if old and kind != old["kind"]:
-                    if state == "subscribed" and ctp.get("logged_in") and ctp.get("connected"):
-                        old["recovered_us"] = now
-                    del opened[key]
-                    old = None
+                waiting = kind in ("subscription_pending", "subscription_not_sent")
+                if not waiting or session is None:
+                    waiting_since.pop(key, None)
+                if state == "subscribed":
+                    episode = opened.pop(key, [])
+                    if connection[1] is not None:
+                        for incident in episode:
+                            incident["recovered_us"] = now
+                    continue
                 if kind is None:
                     continue
-                if old is None:
+                episode = opened.setdefault(key, [])
+                old = episode[-1] if episode else None
+                if old is None or old["kind"] != kind:
                     old = {"kind": kind, "product": product, "contract": code, "run_id": run,
-                           "first_us": now, "last_us": now, "phases": [], "recovered_us": None,
-                           "first_trading_us": None, "last_trading_us": None, "pending_confirmed": False,
-                           "last_session": None, "first_in_session_us": None}
-                    opened[key] = old
+                           "connection": connection[1], "first_us": now, "last_us": now, "phases": [],
+                           "recovered_us": None, "first_trading_us": None, "last_trading_us": None,
+                           "pending_confirmed": False}
+                    episode.append(old)
                     incidents.append(old)
                 old["last_us"] = now
                 if phase not in old["phases"]:
                     old["phases"].append(phase)
-                if trading:
+                if session:
                     old["first_trading_us"] = old["first_trading_us"] or now
                     old["last_trading_us"] = now
-                    connection = (session[0], ctp.get("connections"))
-                    if old["last_session"] != connection:
-                        old["last_session"] = connection
-                        old["first_in_session_us"] = now
-                    if now - old["first_in_session_us"] >= MINUTE:
-                        old["pending_confirmed"] = True
-    results = []
+                    if waiting:
+                        window_start, first = waiting_since.setdefault(key, (session[0], now))
+                        if window_start != session[0]:
+                            waiting_since[key] = (session[0], now)
+                            first = now
+                        if now - first >= MINUTE:
+                            old["pending_confirmed"] = True
     for item in incidents:
-        item.pop("last_session")
-        item.pop("first_in_session_us")
-        pending = item["kind"] == "subscription_pending"
-        confirmed = item["first_trading_us"] is not None and (not pending or item["pending_confirmed"])
+        waiting = item["kind"] in ("subscription_pending", "subscription_not_sent")
+        confirmed = item["first_trading_us"] is not None and (not waiting or item["pending_confirmed"])
         item["severity"] = "FAIL" if confirmed and item["recovered_us"] is None else "WARN"
-        results.append(item)
-    return results
+    return incidents
 
 
 def listing(directory, day, cutoff):
@@ -301,20 +311,22 @@ def ctp_report(directory, day, calendar, start, end, cutoff, selected_run, obser
 
     status, runs, read_error = read_market(directory, days, cutoff, consume)
     run_targets = defaultdict(set)
+    targets_by_run = defaultdict(lambda: defaultdict(set))
     for run in runs:
-        if active_runs and run["run_id"] not in active_runs:
-            continue
-        if selected_run and run["run_id"] != selected_run:
-            continue
         for code in run["instruments"].split(","):
             match = match_id(code)
             if match and match[1] in products:
-                run_targets[match[1]].add(code)
-    detail_samples = [r for r in observations if r.get("instruments") is not None
-                      and (r.get("ctp") or {}).get("trading_day") == days
-                      and r["ctp"].get("heartbeat_current", True)
-                      and (not active_runs or r["ctp"].get("run_id") in active_runs)
-                      and (not selected_run or r["ctp"]["run_id"] == selected_run)]
+                targets_by_run[run["run_id"]][match[1]].add(code)
+                if (not active_runs or run["run_id"] in active_runs) and (
+                        not selected_run or run["run_id"] == selected_run):
+                    run_targets[match[1]].add(code)
+    session_samples = [r for r in observations if (r.get("ctp") or {}).get("trading_day") == days
+                       and r["ctp"].get("heartbeat_current", True) and r["ctp"].get("run_id")
+                       and type(r["ctp"].get("heartbeat_us")) is int
+                       and start <= r["ctp"]["heartbeat_us"] <= min(end, cutoff)
+                       and (not selected_run or r["ctp"]["run_id"] == selected_run)]
+    detail_samples = [r for r in session_samples if r.get("instruments") is not None
+                      and (not active_runs or r["ctp"]["run_id"] in active_runs)]
     detail_sample = detail_samples[-1] if detail_samples else None
     details = detail_sample["instruments"] if detail_sample else None
     late_by_product, late_spans = Counter(), []
@@ -400,7 +412,7 @@ def ctp_report(directory, day, calendar, start, end, cutoff, selected_run, obser
     report = {"status": status, "watermark": watermark if status == "read" else None,
               "published_listing": authority, "runs": dict(run_counts), "phases": dict(phase_counts),
               "read_error": read_error, "active_run_spans": active_runs if status == "read" else {},
-              "subscription_issues": subscription_issues(detail_samples, run_targets, calendar),
+              "subscription_issues": subscription_issues(session_samples, targets_by_run, calendar),
               "instrument_status_sample_us": detail_sample["ctp"]["heartbeat_us"] if detail_sample else None,
               "instrument_late_counter_spans": late_spans,
               "market_run_provenance": [r["run_id"] for r in runs], "products": result,
@@ -613,7 +625,64 @@ def stock_report(directory, day, periods, start, end, cutoff, selected_run, as_o
     }, availability, five_availability
 
 
-def runtime_report(directory, start, end, cutoff, observations, selected_run, active_windows=()):
+def runtime_subscription_failures(rows, eligible, observations, instrument_incidents):
+    breaks, generations = defaultdict(list), {}
+    for sample in observations:
+        ctp = sample.get("ctp") or {}
+        run, when = ctp.get("run_id"), ctp.get("heartbeat_us")
+        if not run or not ctp.get("heartbeat_current") or when is None:
+            continue
+        generation = ctp.get("connections")
+        if not (ctp.get("connected") and ctp.get("logged_in")) or (
+                generation is not None and generation != generations.get(run, generation)):
+            breaks[run].append(when)
+        if generation is not None:
+            generations[run] = generation
+
+    failures, previous = defaultdict(list), {}
+    opened = {}
+    for row in rows:
+        run, when = row["run_id"], row["observed_us"]
+        interval = row["interval_start_us"]
+        earlier, last_interval = previous.get(run, (when, interval))
+        previous[run] = when, interval
+        if (not (row["connected"] and row["logged_in"]) or interval > last_interval + BAR
+                or any(earlier < boundary <= when for boundary in breaks[run])):
+            opened.pop(run, None)
+        if not (row["connected"] and row["logged_in"]):
+            continue
+        failed, targets = row["subscription_failed"], row["target_count"]
+        if interval in eligible and failed:
+            if run not in opened:
+                opened[run] = {"first_us": when, "peak_contracts": 0, "recovered_us": None,
+                               "target_count": targets}
+                failures[run].append(opened[run])
+            incident = opened[run]
+            incident["last_us"] = when
+            incident["peak_contracts"] = max(incident["peak_contracts"], failed)
+        elif run in opened and not failed and targets > 0 and row["subscribed_count"] == targets:
+            incident = opened[run]
+            if targets != incident["target_count"]:
+                del opened[run]
+                continue
+            linked = [item for item in instrument_incidents
+                      if item["run_id"] == run and item["kind"] != "target_omitted"
+                      and item["first_us"] <= when
+                      and (item["recovered_us"] is None or item["recovered_us"] > when)
+                      and item["last_us"] >= incident["first_us"] - MINUTE]
+            if not linked:
+                incident["recovered_us"] = when
+                del opened[run]
+    return {run: {"first_us": incidents[0]["first_us"], "last_us": incidents[-1]["last_us"],
+                  "peak_contracts": max(item["peak_contracts"] for item in incidents),
+                  "recovered_us": (None if any(item["recovered_us"] is None for item in incidents)
+                                   else max(item["recovered_us"] for item in incidents)),
+                  "incidents": incidents}
+            for run, incidents in failures.items()}
+
+
+def runtime_report(directory, start, end, cutoff, observations, selected_run, active_windows=(),
+                   instrument_incidents=()):
     path = directory / "collector-runtime.sqlite"
     if path.is_symlink() or not path.is_file():
         return {"status": "unavailable", "events": [], "read_error": "runtime_database_missing_or_unsafe"}
@@ -676,24 +745,14 @@ def runtime_report(directory, start, end, cutoff, observations, selected_run, ac
         last[run] = ctp
     eligible = {bucket for a, b in active_windows
                 for bucket in range((a + BAR - 1) // BAR * BAR, b - BAR + 1, BAR)}
-    active_runs, failures, unavailable = {}, {}, []
+    active_runs, unavailable = {}, []
     for row in rows:
-        run = row["run_id"]
-        active = row["interval_start_us"] in eligible
-        if active:
-            record_run_span(active_runs, run, row["interval_start_us"], row["interval_end_us"])
-        if not (row["connected"] and row["logged_in"]):
-            if active:
-                unavailable.append(row["interval_start_us"])
+        if row["interval_start_us"] not in eligible:
             continue
-        when, failed = row["observed_us"], row["subscription_failed"]
-        if active and failed:
-            item = failures.setdefault(run, {"first_us": when, "peak_contracts": 0})
-            item["last_us"] = when
-            item["peak_contracts"] = max(item["peak_contracts"], failed)
-            item["recovered_us"] = None
-        elif not failed and run in failures and failures[run]["recovered_us"] is None:
-            failures[run]["recovered_us"] = when
+        record_run_span(active_runs, row["run_id"], row["interval_start_us"], row["interval_end_us"])
+        if not (row["connected"] and row["logged_in"]):
+            unavailable.append(row["interval_start_us"])
+    failures = runtime_subscription_failures(rows, eligible, observations, instrument_incidents)
     observed = {row["interval_start_us"] for row in rows}
     return {"status": "read", "runs": runs, "events": events, "active_run_spans": active_runs,
             "active_subscription_failures": failures, "active_session_unavailable_us": unavailable,

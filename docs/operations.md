@@ -169,7 +169,7 @@ python3 -m scripts.runtime_observation summary --from YYYYMMDD --to YYYYMMDD
 
 手工报告默认保存在 `~/.local/state/derivatives-monitor/observation/manual/`。`--output` 可以指定 JSON 和 Markdown 的共同文件名前缀。指定历史复算截止使用 `--cutoff`，分窗或指定来源使用 `--window-start`、`--window-end` 和 Run 参数。严格 as-of 默认检查股票连续竞价的已发生自然分钟起点，`--as-of` 可提供带偏移的研究时点。
 
-新版自动初报与复核写入同一状态根的 `reports/YYYYMMDD/v2/`。`close.json` 和 `review.json` 指向 `revisions/`，`history/` 保存各次发布和不可读尝试。同级 Markdown 可直接阅读。完整修订可在 SQLite 正常换日后由跨日汇总读取。复核日期沿用自然日，交易日连续性由年历判定。缺失或不可读的自动任务会在相邻调度重试，已完成的昨日复核直接复用。错过多日时，逐个补跑有保留证据的日期。若有新的迟到事实，使用带时区的显式截止重算并保存修订。
+新版自动初报与复核写入同一状态根的 `reports/YYYYMMDD/v2/`。`close.json` 和 `review.json` 指向 `revisions/`，`history/` 保存各次发布和不可读尝试。同级 Markdown 可直接阅读。完整修订可在 SQLite 正常换日后由跨日汇总读取。复核日期沿用自然日，交易日连续性由年历判定。缺失或不可读的自动任务会在相邻调度重试，已验证且无较新待核验复核的报告可以复用。单个日期或阶段出现工具异常时，日报服务继续运行同轮其他任务并以非零状态退出。异常及待重试任务分别保存在状态根的 `report-jobs/errors/` 和 `report-jobs/pending/`，后续调度可重试跨出相邻日期的单项异常。业务质量 FAIL 的报告成功发布时，该次任务执行成功。错过多日时，逐个补跑有保留证据的日期。若有新的迟到事实，使用带时区的显式截止重算并保存修订。
 
 ```bash
 python3 -m scripts.runtime_observation reconcile --date YYYYMMDD --stage close
