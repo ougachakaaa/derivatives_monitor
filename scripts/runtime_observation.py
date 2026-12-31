@@ -89,7 +89,7 @@ def quality_results(calendar, ctp, stock, dual, runtime, events, elapsed):
             not segment["source_level_us"] or segment["maximum_source_level_gap_us"] > 128 * SECOND
             for segment in dual["segments"] if segment["end_us"] - segment["start_us"] >= 128 * SECOND):
         fail.append("dual_source_continuity_gap")
-    if any(event["kind"] == "sampling_gap" for event in events):
+    if any(event["kind"] in ("sampling_gap", "clock_regressed") for event in events):
         warn.append("observer_sampling_gap")
     if runtime["events"]:
         warn.append("runtime_state_changes_or_history_gaps")
@@ -203,6 +203,7 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
                 and all(report["status"] == "read" for report in (ctp, stock, runtime)))
     result = {"schema": 1, "observer_revision": config["revision"], "date": day.strftime("%Y%m%d"),
               "timezone": "Asia/Shanghai", "window_start": stamp(left), "window_end": stamp(right),
+              "sampled_observer_revisions": sorted({row["observer_revision"] for row in samples_in_window}),
               "cutoff": stamp(cutoff), "cutoff_us": cutoff, "ctp_run_filter": ctp_run,
               "stock_run_filter": stock_run, "calendar": calendar, "full_trading_session_elapsed": fully_elapsed,
               "complete_observation_day": complete, "collection_revisions": versions,

@@ -170,6 +170,23 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(runtime_report(self.data, START, START + BAR, START + BAR, [], None)["status"],
                          "unavailable")
 
+    def test_source_alert_is_a_successful_observation(self):
+        when = datetime(2026, 12, 31, 13, 0, tzinfo=ZONE)
+        stock = {"run_id": RUN, "status": "ok", "quote_state": "stale"}
+        ctp = {"run_id": RUN, "logged_in": True, "heartbeat_us": START, "trading_day": DAY_ID}
+        container = {"state": "running", "id": "TEST DOUBLE", "image_sha": "TEST DOUBLE"}
+        processes = json.dumps({role: {"state": "running", "pid": 2}
+                                for role in ("collector", "stock")})
+        with patch("scripts.observation_host.target_container", return_value=(container, None)), patch(
+                "scripts.observation_host.docker", return_value=processes), patch(
+                "scripts.observation_host.resources", return_value=({}, None)), patch(
+                "scripts.observation_host.read_runtime_status", return_value=(ctp, [])), patch(
+                "scripts.observation_host.diagnostic", return_value={"process_alive": True, "status": "running"}), patch(
+                "scripts.observation_host.stock_status", return_value=stock):
+            result = observe(self.config, when)
+        self.assertEqual(result["outcome"], "success")
+        self.assertEqual(result["alerts"], ["stock_quote_stale"])
+
     def test_busy_runtime_is_unknown(self):
         path = self.runtime()
         with closing(sqlite3.connect(path)) as writer:

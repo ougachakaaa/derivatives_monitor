@@ -293,6 +293,9 @@ def gap_event(previous, current):
     if not previous:
         return None
     elapsed = current["slot_us"] - previous["slot_us"]
+    if elapsed < 0:
+        return {"kind": "clock_regressed", "start_us": current["slot_us"],
+                "end_us": previous["slot_us"], "at_us": current["observed_us"], "cause": "UNKNOWN"}
     changed_boot = previous.get("boot_id") != current.get("boot_id")
     if elapsed <= previous["next_due_us"] - previous["slot_us"] and not changed_boot:
         return None
@@ -332,10 +335,11 @@ def observe(config, now, *, force=False):
         container, error = target_container(config["project"], config["service"])
         current["container"] = container
         errors = [error] if error else []
+        alerts = []
         processes = {}
         if container["state"] == "running":
             if container["image_sha"] != config["image_sha"]:
-                errors.append("unexpected_image")
+                alerts.append("unexpected_image")
             try:
                 output = json.loads(docker("exec", container["id"], "/usr/bin/python3",
                                            "/opt/deployment/container_runtime.py", "status"))
@@ -343,11 +347,11 @@ def observe(config, now, *, force=False):
                     started_role = output[role]
                     processes[role] = {k: started_role.get(k) for k in ("pid", "started_us", "state")}
                     if started_role["state"] != "running":
-                        errors.append(role + "_process_abnormal")
+                        alerts.append(role + "_process_abnormal")
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 errors.append("process_evidence_unavailable")
         elif container["state"] not in ("UNKNOWN", "docker_stopped"):
-            errors.append("container_" + container["state"])
+            alerts.append("container_" + container["state"])
         current["processes"] = processes
         try:
             runtime = read_runtime_status(root / "data")
@@ -358,7 +362,7 @@ def observe(config, now, *, force=False):
         ctp.update(heartbeat_current=state_ctp["process_alive"], runtime_state=state_ctp["status"])
         current["ctp"] = ctp
         if not ctp["heartbeat_current"] and container["state"] == "running":
-            errors.append("ctp_runtime_" + ctp["runtime_state"])
+            (alerts if runtime is not None else errors).append("ctp_runtime_" + ctp["runtime_state"])
         stock = stock_status(root / "stock-data")
         current["stock"] = {key: stock.get(key) for key in STOCK_FIELDS}
         latest = stock.get("latest_batch") or {}
@@ -366,12 +370,12 @@ def observe(config, now, *, force=False):
                                              ("id", "outcome", "http_status", "requested_ms",
                                               "committed_ms", "valid_symbols")}
         if stock["status"] in ("unknown", "stale") and container["state"] == "running":
-            errors.append("stock_runtime_" + stock["status"])
+            (alerts if stock.get("run_id") else errors).append("stock_runtime_" + stock["status"])
         if phase == "continuous":
             if ctp["heartbeat_current"] and not ctp["logged_in"]:
-                errors.append("ctp_session_unavailable")
+                alerts.append("ctp_session_unavailable")
             if stock.get("quote_state") in ("unavailable", "all_invalid", "all_missing", "stale"):
-                errors.append("stock_quote_" + stock["quote_state"])
+                alerts.append("stock_quote_" + stock["quote_state"])
         try:
             universe = read_json(root / "data/.universe-status.json")
             current["universe_generation"] = universe.get("generation")
@@ -398,6 +402,8 @@ def observe(config, now, *, force=False):
         current["observer_child_cpu_us"] = round((children.ru_utime + children.ru_stime) * SECOND)
         current["observer_rss_bytes"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
         current["observer_child_peak_rss_bytes"] = children.ru_maxrss * 1024
+        current["measurement_errors"] = sorted(set(errors))
+        current["collector_alerts"] = sorted(set(alerts))
         current["outcome"] = ("failed" if not ctp.get("run_id") and not stock.get("run_id")
                               and container["state"] == "UNKNOWN" else "partial" if errors else "success")
         # Persist only changed error events plus rolling first/last/count in the latest sample.
@@ -405,7 +411,7 @@ def observe(config, now, *, force=False):
         current["active_errors"] = {key: {"first_us": prior.get(key, {}).get("first_us", current["observed_us"]),
                                            "last_us": current["observed_us"],
                                            "count": prior.get(key, {}).get("count", 0) + 1}
-                                    for key in sorted(set(errors))}
+                                    for key in sorted(set(errors + alerts))}
         events = [{"kind": "error_started", "error": key, "at_us": current["observed_us"]}
                   for key in current["active_errors"].keys() - prior.keys()]
         events.extend({"kind": "error_recovered", "error": key, "at_us": current["observed_us"], **prior[key]}
@@ -429,7 +435,8 @@ def observe(config, now, *, force=False):
         append(out / "samples.jsonl", [current])
         append(out / "events.jsonl", events)
         return {"outcome": current["outcome"], "slot": stamp(slot), "errors": sorted(set(errors)),
-                "elapsed_us": current["elapsed_us"], "observer_revision": config["revision"]}
+                "alerts": current["collector_alerts"], "elapsed_us": current["elapsed_us"],
+                "observer_revision": config["revision"]}
 
 
 def distribution(values):
