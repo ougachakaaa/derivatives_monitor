@@ -14,7 +14,7 @@ from data_provider.market_calendar import ZONE
 from data_provider.tests.runtime_fixture import create_runtime_schema
 from scripts.observation_audit import BAR, SECOND, at, calendar_day, ctp_report, expected_buckets, runtime_report
 from scripts.observation_host import gap_event, observe, read_records, schedule, target_container
-from scripts.runtime_observation import auto, make_report, publish_day, summaries
+from scripts.runtime_observation import auto, make_report, partial_projection, publish_day, summaries
 from stock_collector.store import DayStore
 
 DAY = date(2026, 12, 31)
@@ -194,6 +194,16 @@ class ObservationTest(unittest.TestCase):
             result = runtime_report(self.data, START, START + BAR, START + BAR, [], None)
             self.assertEqual(result["status"], "unavailable")
             self.assertEqual(result["events"], [])
+
+    def test_partial_forecast_scales_measured_day_files(self):
+        report = {"date": DAY_ID, "calendar": calendar_day(DAY),
+                  "resources": {"last_us": at(DAY, 10, 30),
+                                "file_latest_bytes": {"market": 1000, "stock": 100}}}
+        result = partial_projection(report)
+        self.assertEqual(result["files"]["market"]["projected_day_file_bytes"], 4000)
+        self.assertEqual(result["files"]["stock"]["projected_day_file_bytes"], 395)
+        report["resources"]["last_us"] = at(DAY, 9, 40)
+        self.assertIsNone(partial_projection(report))
 
     def test_daily_revisions_idempotent_and_no_half_day_qualification(self):
         self.market()

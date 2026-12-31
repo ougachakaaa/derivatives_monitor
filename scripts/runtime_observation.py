@@ -341,6 +341,32 @@ def read_pointer(path):
         return None
 
 
+def partial_projection(report):
+    """Scale observed day-file footprints by elapsed exchange time, excluding sidecars."""
+    resources = report["resources"]
+    last = resources["last_us"]
+    if last is None:
+        return None
+    day = parse_day(report["date"])
+    calendar = report["calendar"]
+    footprints = resources["file_latest_bytes"]
+    estimates = {}
+    for key, periods in (("market", continuous(calendar, "IF")), ("stock", stock_periods(day, calendar))):
+        full = sum(b - a for a, b in periods)
+        elapsed = sum(b - a for a, b in clip(periods, at(day, 0), last))
+        measured = footprints.get(key)
+        # Less than half an hour is too sensitive to SQLite allocation and pre-open writes.
+        if elapsed < 30 * MINUTE or not measured:
+            return None
+        estimates[key] = {"observed_bytes": measured, "elapsed_active_us": elapsed, "full_active_us": full,
+                          "projected_day_file_bytes": (measured * full + elapsed - 1) // elapsed}
+    return {
+        "date": report["date"], "files": estimates,
+        "projected_retained_day_files_bytes": sum(row["projected_day_file_bytes"] for row in estimates.values()),
+        "excluded_from_partial_projection": ["runtime_growth", "observer_evidence_growth", "docker_log_occupancy"],
+    }
+
+
 def summaries(config, first, last, cutoff):
     days, longest, streak, stable = [], 0, 0, None
     day = first
@@ -358,17 +384,23 @@ def summaries(config, first, last, cutoff):
         day += timedelta(days=1)
     growth = [d["resources"]["retained_growth_bytes"] for d in days if d["complete_observation_day"]
               and d["resources"]["retained_growth_bytes"] is not None]
-    partial = [d["resources"]["retained_growth_bytes"] for d in days
-               if d["resources"]["retained_growth_bytes"] is not None]
-    basis = growth or partial
+    partial = [projection for d in days if (projection := partial_projection(d))]
+    basis = growth or [row["projected_retained_day_files_bytes"] for row in partial]
     rate = max(basis, default=None)
     peak = max((d["resources"]["temporary_file_peak_bytes"] or 0 for d in days), default=0)
     forecast = {str(n): {"projected_additional_retained_bytes": max(0, rate) * n,
                          "observed_temporary_peak_bytes": peak} if rate is not None else None
                 for n in (1, 5, 10, 20)}
-    forecasts = {"status": "estimated" if growth else "provisional_partial_day" if partial else "UNKNOWN",
-                 "daily_measured_samples": basis, "forecast": forecast,
-                 "basis": "maximum net measured data + observation evidence growth; actual Docker log occupancy separate"}
+    forecasts = {
+        "status": "estimated" if growth else "provisional_partial_day" if partial else "UNKNOWN",
+        "complete_day_retained_growth_samples_bytes": growth,
+        "partial_day_file_extrapolations": partial,
+        "forecast": forecast,
+        "basis": ("maximum measured complete-day net data + observation evidence growth" if growth else
+                  "maximum partial-day market and stock SQLite footprint scaled by elapsed market time"),
+        "docker_log_occupancy": "UNKNOWN" if not any(
+            d["resources"]["docker_log_file_bytes"] for d in days) else "reported separately",
+    }
     return {"schema": 1, "timezone": "Asia/Shanghai", "cutoff": stamp(cutoff),
             "complete_days": sum(day["complete_observation_day"] for day in days),
             "current_consecutive_complete_days": streak, "longest_consecutive_complete_days": longest,

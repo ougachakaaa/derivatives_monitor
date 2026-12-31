@@ -495,6 +495,7 @@ def resource_report(samples, evidence_bytes):
         "distributions": {key: distribution([r.get(key, r["resources"].get(key)) for r in rows])
                           for key in (*HOST_FIELDS, "observer_child_cpu_us", "observer_child_peak_rss_bytes")},
         "file_growth_bytes": file_growth, "file_peak_bytes": file_peaks,
+        "file_latest_bytes": rows[-1]["resources"]["file_bytes"] if rows else {},
         "docker_counters_delta_bytes": dict(totals), "deltas_by_phase": deltas,
         "docker_counters_basis": {
             "block": sorted({r["resources"]["block_io_basis"] for r in rows
