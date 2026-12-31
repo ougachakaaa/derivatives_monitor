@@ -70,6 +70,8 @@ Collector Run 生命周期的 authority 位于 Runtime DB；Raw 日库的 runs �
 
 数据集的精确 schema、锁、版本、时间、质量、选择和错误规则不在本表重复，分别见 [Raw Boundary](docs/contracts/raw-boundary.md)、[Collector](collector/CONTRACT.md)、[Universe tool](collector/scripts/CONTRACT.md)、[Read Path](docs/contracts/read-path.md)、[Data Provider](data_provider/CONTRACT.md)、[Market Frame](data_provider/contracts/market-frame.md)、[Calendar / Universe](docs/contracts/market-session.md)、[Deployment](docs/contracts/deployment.md)及 [Analytics / Skew v1](analytics/contracts/analytics-skew.md)。
 
+宿主归档 CLI 通过生产者的只读边界发布交易日快照，将传输、校验和恢复放在独立路径。发布与恢复格式见[交易日归档契约](docs/contracts/trading-day-archive.md)。
+
 ## Runtime 与模块边界
 
 正式 runtime 由独立的 C++ Collector、Python Query/FastAPI 和 React Dashboard 组成。原生 systemd 通过 Vite 服务页面，Docker Compose 通过 Nginx 服务构建产物。正式 Docker 在一个容器内独立管理股票采集与 Universe 清单进程，原生部署由对应的用户定时服务运行工具。两套部署入口共享上述组件边界，但具体进程、挂载、端口、构建输入和生命周期规则由 [Deployment Contract](docs/contracts/deployment.md)定义，实际命令见 [Operations](docs/operations.md)及模块 README。

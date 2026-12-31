@@ -153,6 +153,13 @@ def create_app(directory=None, calendar_directory=None, *, reference_directory=N
             raise QueryError(400, "limit must be 1–200 and instrument must be an exact code")
         return store.snapshots(day, instrument, limit)
 
+    @app.get("/api/market-bars")
+    def market_bars(request: Request, day: str, instrument: str | None = None, limit: int = 50):
+        parameters(request, ("day", "instrument", "limit"))
+        if not 1 <= limit <= 200 or (instrument is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", instrument)):
+            raise QueryError(400, "limit must be 1–200 and instrument must be an exact code")
+        return store.market_bars(day, instrument, limit)
+
     return app
 
 

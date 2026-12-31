@@ -23,6 +23,7 @@ python3 tests/run.py docker-recovery
 
 | Profile | 前提与动作 |
 |---|---|
+| `archive` | 隔离 TEST DOUBLE 日归档、下载、校验和恢复，以及只读盘中证据回归 |
 | `docs` | 检查链接、authority、依赖方向、模块 Docker policy、Collector SDK manifest，并运行检查器自测；不访问外网 |
 | `analytics-contract` | 标准库核对 Analytics 拥有的冻结策略、fixture、生成器哈希、价格/IV/delta/远期/两翼及失败回归 |
 | `analytics` | 在 contract 检查上运行生产 Analytics、Skew HTTP 与临时 SQLite TEST DOUBLE 回归 |

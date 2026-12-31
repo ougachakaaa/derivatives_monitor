@@ -147,4 +147,33 @@ Collector 活跃但所查历史日已关闭且缺 sidecar 时，Query 按 [Read 
 
 开发期不兼容 Runtime 库仅按 [Deployment 的有限例外](contracts/deployment.md#数据与隔离)显式重建：停止 Collector、关闭读连接并确认 writer 锁释放，核对实际 DataDirectory 和不兼容 schema，仅删除旧 `collector-runtime.sqlite`，然后启动已实现当前协议的版本创建新库。存在异常退出 journal 时先完成正常恢复及停机，不直接清理 sidecar；不得删除 Market 日库或从其回填 Runtime History。该操作丢弃旧格式运行历史，不是备份恢复或自动升级步骤。
 
-在线备份需 SQLite backup API 或其他已验证的一致性方案，不允许直接复制活跃主文件。当前没有自动在线备份工具；不要把上述人工规程记成已完成演练。运行时 SQLite 的只读锁规则仍适用。
+在线日归档使用下文的[周末归档和回读](#周末归档和回读)入口。上述正常停机规程用于完整 Runtime 库及独立审核参考包的备份。
+
+## 周末归档和回读
+
+归档 CLI 使用 Python 标准库。完整格式和状态见 [交易日归档契约](contracts/trading-day-archive.md)。源根目录使用部署的 `data/` 和 `stock-data/`，归档、下载和恢复分别使用独立目录。以现有 WSL 宿主只读命名空间为例，先设置 `FORMAL`、`OBS`、`SERVER`、`COLLECTION_REVISION` 和 `IMAGE_DIGEST`。在确认年历文件及股票规则对应固定采集版本后传入 `--calendar-bound`。使用显式 `--calendar-dir` 指定审核 CFFEX 年历目录时，周末范围查询也使用该目录。
+
+```bash
+python3 -m scripts.archive list --store "$SERVER" --source-root "$FORMAL" --from 20261221 --to 20261231
+systemd-run --user --wait --pipe --collect -p PrivateUsers=yes \
+  -p "ReadOnlyPaths=$FORMAL $OBS" -p UMask=0077 -p Nice=10 -p IOSchedulingClass=idle \
+  --working-directory="$PWD" /usr/bin/python3 -m scripts.archive create \
+  --source-root "$FORMAL" --observer-dir "$OBS" --store "$SERVER" \
+  --collection-revision "$COLLECTION_REVISION" --image "$IMAGE_DIGEST" --calendar-bound \
+  --from 20261221 --to 20261231
+```
+
+在本机或 NAS 指向日归档根目录，拉取时会自动核验。中断、坏包或更新后重跑同一命令。SSH 使用已有授权、主机密钥和两端 rsync。把 `--source` 换成本机独立目录即可使用本地传输。
+
+```bash
+python3 -m scripts.archive pull --source hg@archive-host:/srv/dm/archive \
+  --dest "$HOME/dm-history" --from 20261221 --to 20261231
+python3 -m scripts.archive verify --store "$HOME/dm-history" --from 20261221 --to 20261231 --json
+python3 -m scripts.archive restore --store "$HOME/dm-history" --output "$HOME/dm-restore" --date 20261231
+```
+
+恢复结果位于 `$HOME/dm-restore/20261231/<revision>`。在空闲的本地端口启动 [Query](../query/README.md)，将 `DATA_DIR` 指向其中的 `market/`，将 `MARKET_CALENDAR_DIR` 指向 `calendar/`。用 `/api/market-bars?day=20261231&instrument=<实际合约>&limit=1` 查询。股票样本从 `stock/20261231.sqlite` 本地只读导出。固定参考包回放继续依照[隔离恢复规程](#备份与隔离恢复演练)。
+
+将本地 `.receipts/日期/版本.json` 通过已有私有传输路径提供给服务端，保留 `.receipts` 层级。以同一套源路径和部署版本参数运行 `archive cleanup --dry-run --store "$SERVER" --source-root "$FORMAL" --receipts "$RECEIPT_ROOT" --date 20261231`，并传入归档时使用的观察器和年历参数。输出仅为候选和阻断原因。按现有 writer 保护，正式 Collector 持有目录锁时，清理预览会保守阻断。
+
+使用 `archive capacity --store "$SERVER"` 估算 1、5、10、20 日周转量。传入实测或有依据的 `--runtime-per-day`、`--observer-per-day`、`--image-bytes`、`--log-bytes`；缺值为 UNKNOWN。系统预留和安全余量各默认 8 GB，可按目标盘实况调整。

@@ -134,6 +134,15 @@ class Store:
                 + clause + " ORDER BY received_us DESC,id DESC LIMIT ?", params)]
         return {"day": day, "rows": rows}
 
+    def market_bars(self, day, instrument, limit):
+        with self._validated_snapshot(day, schema_version=2) as db:
+            clause = "WHERE InstrumentID=?" if instrument is not None else ""
+            params = (instrument, limit) if instrument is not None else (limit,)
+            rows = [dict(row) for row in db.execute(
+                "SELECT * FROM market_bars " + clause
+                + " ORDER BY bucket_start_us DESC,id DESC LIMIT ?", params)]
+        return {"day": day, "rows": rows}
+
     def heartbeat(self):
         from data_provider.runtime_status import read_runtime_status, diagnostic
         try:
