@@ -148,3 +148,30 @@ Collector 活跃但所查历史日已关闭且缺 sidecar 时，Query 按 [Read 
 开发期不兼容 Runtime 库仅按 [Deployment 的有限例外](contracts/deployment.md#数据与隔离)显式重建：停止 Collector、关闭读连接并确认 writer 锁释放，核对实际 DataDirectory 和不兼容 schema，仅删除旧 `collector-runtime.sqlite`，然后启动已实现当前协议的版本创建新库。存在异常退出 journal 时先完成正常恢复及停机，不直接清理 sidecar；不得删除 Market 日库或从其回填 Runtime History。该操作丢弃旧格式运行历史，不是备份恢复或自动升级步骤。
 
 在线备份需 SQLite backup API 或其他已验证的一致性方案，不允许直接复制活跃主文件。当前没有自动在线备份工具；不要把上述人工规程记成已完成演练。运行时 SQLite 的只读锁规则仍适用。
+
+## WSL 宿主运行观察
+
+在审查版本的干净开发 worktree 上安装。参数取正式部署根、Compose 项目名和现运行镜像 ID。安装文件和证据各自位于用户目录，两个 user timer 彼此独立。
+
+```bash
+./scripts/install_observation.sh "$HOME/.local/state/derivatives-monitor/wp1" derivatives-monitor "$image_sha"
+systemctl --user list-timers --all 'dm-observation*.timer'
+journalctl --user -u dm-observation.service -u dm-observation-report.service
+```
+
+从当前安装版本运行观察与审计命令。
+
+```bash
+cd "$(systemctl --user show -p WorkingDirectory --value dm-observation.service)"
+python3 -m scripts.runtime_observation audit --date "$(TZ=Asia/Shanghai date +%Y%m%d)"
+python3 -m scripts.runtime_observation summary --from YYYYMMDD --to YYYYMMDD
+```
+
+手工报告默认保存在 `~/.local/state/derivatives-monitor/observation/manual/`。`--output` 可以指定 JSON 和 Markdown 的共同文件名前缀。固定历史复算使用 `--cutoff`、`--window-start`、`--window-end` 和来源 Run 参数。严格 as-of 默认检查股票连续竞价的已发生自然分钟起点，`--as-of` 可提供带偏移的研究时点。自动日报和次日复核在同一状态根的 `reports/YYYYMMDD/`，`close.json` 和 `review.json` 指向内容寻址的 `revisions/`，同级 Markdown 可以直接读取。重复执行按内容重用报告，直到发现水位或证据变化。错过多个调度日时，可用日期范围命令复核保留的行情和观察证据。
+
+```bash
+systemctl --user disable --now dm-observation.timer dm-observation-report.timer
+systemctl --user enable --now dm-observation.timer dm-observation-report.timer
+```
+
+在 `Linger=no` 时，最后一个用户会话结束后调度可能停止。WSL 停止或 Windows 休眠会产生观察空洞，恢复后按事实识别；缺少能够判定原因的宿主证据时记录 `UNKNOWN`。观察器每天分卷。建议分别在 30 天和 180 天后人工归档观察原始记录和聚合报告，先保留审查所需的日期、版本和水位。口径见[长期试运行证据](verification.md#长期试运行证据)。

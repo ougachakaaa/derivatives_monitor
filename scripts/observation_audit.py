@@ -1,0 +1,559 @@
+"""Read-only daily audits over the formal Market, Runtime and stock evidence."""
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import datetime, time, timedelta, timezone
+from itertools import groupby
+from math import isfinite
+from pathlib import Path
+import json
+import sqlite3
+import time as clock
+
+from data_provider.contract_coverage import match_id, read_json
+from data_provider.errors import DataProviderError, DataNotFoundError
+from data_provider.market_calendar import Calendar, CalendarError, DEFAULT_DIRECTORY, INDEX_PRODUCTS, ZONE
+from data_provider.storage import Store
+from scripts.collection_status import stock_evidence
+from scripts.live_continuity import BAR, GRACE, SECOND, CTP_GAP, maximum_gap, merged, stock_timeline
+from scripts.sample_live import reconcile_stock
+from stock_collector.calendar import session_state
+from stock_collector.store import stale_after_ms
+
+MINUTE = 60 * SECOND
+INTERVAL = 60
+FUTURES = INDEX_PRODUCTS[:4]
+OPTIONS = INDEX_PRODUCTS[4:]
+READ_ERRORS = (OSError, sqlite3.Error, DataProviderError, ValueError, KeyError, TypeError)
+
+
+def us(dt):
+    return (dt - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+
+
+def at(day, hour, minute=0):
+    return us(datetime.combine(day, time(hour, minute), ZONE))
+
+
+def stamp(value):
+    seconds, micros = divmod(value, SECOND)
+    return datetime.fromtimestamp(seconds, ZONE).replace(microsecond=micros).isoformat()
+
+
+def fraction(count, total, basis):
+    return {"numerator": count, "denominator": total,
+            "ratio": count / total if count is not None and total else None, "basis": basis}
+
+
+def calendar_day(day, directory=DEFAULT_DIRECTORY):
+    stock = session_state(datetime.combine(day, time(10), ZONE))
+    try:
+        calendar = Calendar(Path(directory) / f"{day.year}.json")
+        exchange = calendar.data["exchanges"]["CFFEX"]
+        if not calendar.start <= day <= calendar.end:
+            raise CalendarError("outside calendar coverage")
+    except (CalendarError, KeyError):
+        return {"ctp": "UNKNOWN", "stock": stock, "products": {}}
+    product_periods = {
+        product: [(us(p["start"]), us(p["end"]), p["phase"])
+                  for p in calendar.periods("CFFEX", product)
+                  if p["trading_day"] == day.strftime("%Y%m%d")]
+        for product in INDEX_PRODUCTS
+    }
+    return {"ctp": "OPEN" if product_periods["IF"] else "CLOSED",
+            "stock": stock, "products": product_periods, "version": calendar.data["version"],
+            "sources": exchange["sources"]}
+
+
+def clip(periods, start, end):
+    return [(max(a, start), min(b, end)) for a, b in periods if max(a, start) < min(b, end)]
+
+
+def continuous(calendar, product):
+    return [(a, b) for a, b, phase in calendar["products"].get(product, ()) if phase == "CONTINUOUS"]
+
+
+def stock_periods(day, calendar):
+    if calendar["stock"] != "continuous":
+        return []
+    return [(at(day, 9, 30), at(day, 11, 30)), (at(day, 13), at(day, 14, 57))]
+
+
+def expected_buckets(periods, cutoff):
+    return {bucket for a, b in periods
+            for bucket in range((a + BAR - 1) // BAR * BAR, min(b, cutoff - GRACE) - BAR + 1, BAR)}
+
+
+def phase_for(periods, event, boundaries):
+    midnight, open_at, lunch, noon, resume, tomorrow = boundaries
+    if not periods or not midnight <= event < tomorrow:
+        return "unknown"
+    for start, end, phase in periods:
+        if start <= event < end:
+            if phase == "CONTINUOUS":
+                return "continuous"
+            return "pre_open" if start < noon else "closing_auction"
+    if lunch <= event < resume:
+        return "lunch_break"
+    return "pre_open" if event < open_at else "post_close"
+
+
+def separate_bucket_runs(values):
+    """Break missing runs at session boundaries as well as at observed buckets."""
+    current = longest = 0
+    previous = None
+    for value in sorted(values):
+        current = current + BAR if previous is not None and value - previous == BAR else BAR
+        longest = max(longest, current)
+        previous = value
+    return longest
+
+
+def listing(directory, day, cutoff):
+    candidates = []
+    for path in (directory / "universe/generations").glob("*/manifest.json"):
+        try:
+            manifest = read_json(path)
+            if (manifest.get("scope") == "cffex-index" and manifest["requested_day"] == day
+                    and manifest["updated_us"] <= cutoff):
+                candidates.append((manifest["updated_us"], path.parent.name, manifest))
+        except READ_ERRORS:
+            continue
+    if not candidates:
+        return {}, None
+    updated, generation, manifest = max(candidates, key=lambda item: item[:2])
+    return manifest["products"], {"generation": generation, "updated_us": updated}
+
+
+def read_market(directory, day, cutoff, consume):
+    store = Store(directory)
+    try:
+        with store._validated_snapshot(day, schema_version=2) as db:
+            upper = db.execute("SELECT max(id) FROM market_bars").fetchone()[0] or 0
+            runs = [dict(row) for row in db.execute(
+                "SELECT run_id,started_us,instruments FROM runs WHERE started_us<=?", (cutoff,))]
+        lower = 0
+        while lower < upper:
+            with store._validated_snapshot(day, schema_version=2) as db:
+                rows = db.execute("""
+                    SELECT id,run_id,InstrumentID,bucket_start_us,bucket_end_us,
+                           first_event_us,last_event_us,first_received_us,last_received_us,
+                           close_received_us,committed_us,callback_count,valid_last_price_count,
+                           bar_close,is_partial,partial_reasons
+                    FROM market_bars WHERE id>? AND id<=? ORDER BY id LIMIT 8192
+                    """, (lower, upper)).fetchall()
+            if not rows:
+                break
+            lower = rows[-1]["id"]
+            for row in rows:
+                if row["committed_us"] <= cutoff:
+                    consume(row)
+        return "read", runs
+    except DataNotFoundError:
+        return "missing", []
+    except READ_ERRORS:
+        return "unavailable", []
+
+
+def ctp_report(directory, day, calendar, start, end, cutoff, selected_run, observations, windowed):
+    by_code, by_product = defaultdict(set), defaultdict(set)
+    products = {p: Counter() for p in INDEX_PRODUCTS}
+    phase_counts, run_counts = Counter(), Counter()
+    commits, availability, received = defaultdict(set), {}, defaultdict(set)
+    watermark = {"id": 0, "committed_us": None}
+    old_after_close = defaultdict(lambda: defaultdict(Counter))
+    days = day.strftime("%Y%m%d")
+    official, authority = listing(directory, days, cutoff)
+    windows = {p: clip(continuous(calendar, p), start, end) for p in INDEX_PRODUCTS}
+    expected = {p: expected_buckets(windows[p], cutoff) for p in INDEX_PRODUCTS}
+
+    boundaries = (at(day, 0), at(day, 9, 30), at(day, 11, 30), at(day, 12),
+                  at(day, 13), at(day + timedelta(days=1), 0))
+    post_start, post_end = at(day, 15, 27), at(day, 15, 41)
+
+    def consume(row):
+        watermark["id"] = max(watermark["id"], row["id"])
+        watermark["committed_us"] = max(watermark["committed_us"] or 0, row["committed_us"])
+        code = row["InstrumentID"]
+        match = match_id(code)
+        if (not match or match[1] not in products
+                or selected_run and row["run_id"] != selected_run):
+            return
+        product = match[1]
+        event, commit, bucket, close = (row[key] for key in
+                                       ("last_event_us", "committed_us", "bucket_start_us", "bucket_end_us"))
+        if windowed and not start <= bucket < end:
+            return
+        counts = products[product]
+        phase = phase_for(calendar["products"].get(product, ()), event, boundaries)
+        phase_counts[phase] += 1
+        run_counts[row["run_id"]] += 1
+        if phase == "post_close":
+            out = old_after_close[row["run_id"]][product]
+            out["all_post_close"] += 1
+            for field, value in (("last_event_us", event), ("bucket_start_us", bucket), ("committed_us", commit)):
+                out[field + "_1527_1541"] += post_start <= value < post_end
+            out["partial"] += row["is_partial"]
+            out["first_id"] = min(out.get("first_id", row["id"]), row["id"])
+            out["last_id"] = max(out["last_id"], row["id"])
+            out["first_event_us"] = min(out.get("first_event_us", row["first_event_us"]), row["first_event_us"])
+            out["last_event_us"] = max(out["last_event_us"], event)
+            out["last_commit_us"] = max(out["last_commit_us"], commit)
+        counts["bars"] += 1
+        counts["callbacks_in_bars"] += row["callback_count"]
+        counts["invalid_last_price_callbacks"] += row["callback_count"] - row["valid_last_price_count"]
+        counts["partial_bars"] += row["is_partial"]
+        counts["event_over_receive_by_1s"] += event - row["close_received_us"] > SECOND
+        valid_time = (bucket % BAR == 0 and close == bucket + BAR
+                      and bucket <= row["first_event_us"] <= event < close
+                      and row["first_received_us"] <= row["last_received_us"] <= commit
+                      and close + GRACE <= commit)
+        counts["invalid_bar_time"] += not valid_time
+        if row["callback_count"]:
+            received[product].add(code)
+        price = row["bar_close"]
+        if (not valid_time or not row["valid_last_price_count"] or price is None
+                or not isfinite(price) or price <= 0):
+            return
+        counts["valid_bars"] += 1
+        if bucket in expected[product]:
+            counts["continuous_valid_bars"] += 1
+            by_code[code].add(bucket)
+            by_product[product].add(bucket)
+            commits[product].add(commit)
+        if phase == "continuous" and (not windowed or start <= commit <= end):
+            left, right = max(commit, event), min(commit, event) + CTP_GAP
+            if left < right:
+                availability[left] = max(availability.get(left, 0), right)
+
+    status, runs = read_market(directory, days, cutoff, consume)
+    run_targets = defaultdict(set)
+    for run in runs:
+        if selected_run and run["run_id"] != selected_run:
+            continue
+        for code in run["instruments"].split(","):
+            match = match_id(code)
+            if match and match[1] in products:
+                run_targets[match[1]].add(code)
+    detail_samples = [r for r in observations if r.get("instruments") is not None
+                      and (r.get("ctp") or {}).get("trading_day") == days
+                      and (not selected_run or r["ctp"]["run_id"] == selected_run)]
+    detail_sample = detail_samples[-1] if detail_samples else None
+    details = detail_sample["instruments"] if detail_sample else None
+    late_by_product, late_spans = Counter(), []
+    for before, after in zip(detail_samples, detail_samples[1:]):
+        first, last = before["instruments"], after["instruments"]
+        if (before["ctp"]["run_id"] != after["ctp"]["run_id"] or first.keys() != last.keys()
+                or any(first[code][2] > last[code][2] for code in first)):
+            continue
+        late_spans.append([before["ctp"]["heartbeat_us"], after["ctp"]["heartbeat_us"], after["ctp"]["run_id"]])
+        for code in first:
+            if match := match_id(code):
+                late_by_product[match[1]] += last[code][2] - first[code][2]
+    all_commits = set().union(*commits.values())
+    result = {}
+    for product in INDEX_PRODUCTS:
+        reference = official.get(product, {})
+        published = set(reference.get("discovered_ids", ()))
+        # Coverage is relative to the same-day published chain when available.
+        codes = published | run_targets[product] | received[product]
+        observed = received[product]
+        subscribed = {code for code in (details or {}) if code in codes and details[code][0] == "subscribed"}
+        callback_receipt = {code for code in (details or {}) if code in codes and
+                            len(details[code]) > 3 and details[code][3] == days}
+        valid = {code for code in codes if by_code[code]}
+        buckets = expected[product]
+        contract_stats = {}
+        for code in sorted(codes):
+            good = by_code[code]
+            contract_stats[code] = dict(
+                coverage=fraction(len(good), len(buckets), "sealed continuous natural 15s buckets"),
+                maximum_missing_us=separate_bucket_runs(buckets - good),
+                missing_buckets_us=sorted(buckets - good) if product in FUTURES else None)
+        months = {}
+        if product in OPTIONS:
+            for month in sorted({match_id(code)[2] for code in codes}):
+                month_codes = {code for code in codes if match_id(code)[2] == month}
+                strikes = defaultdict(set)
+                observed_strikes = defaultdict(set)
+                for code in month_codes:
+                    _, side, strike = code.split("-")
+                    strikes[strike].add(side)
+                    if code in valid:
+                        observed_strikes[strike].add(side)
+                months[month] = {
+                    "observed_contracts": fraction(len(month_codes & valid), len(month_codes), "published/target/observed union"),
+                    "published_or_target_cp_pairs": sum(len(sides) == 2 for sides in strikes.values()),
+                    "observed_cp_pairs": sum(len(sides) == 2 for sides in observed_strikes.values()),
+                    "unobserved_contracts": sorted(month_codes - valid),
+                    "coverage_distribution_by_bucket_count": dict(sorted(Counter(
+                        len(by_code[code]) for code in month_codes).items()))}
+        result[product] = {
+            "counts": {key: products[product][key] for key in (
+                "bars", "valid_bars", "continuous_valid_bars", "callbacks_in_bars", "partial_bars",
+                "invalid_last_price_callbacks", "invalid_bar_time", "event_over_receive_by_1s")},
+            "listing": {"published": len(published) if reference else None,
+                        "source_day": reference.get("data_date"),
+                        "requested_day": reference.get("requested_day"), "source": reference.get("source"),
+                        "completeness": reference.get("completeness"), "stale": reference.get("stale"),
+                        "independent_full_listing": "UNKNOWN" if product in OPTIONS or not reference else
+                        ("PASS" if reference.get("completeness") == "complete" else "UNKNOWN")},
+            "target_contracts": len(run_targets[product]) if runs else None,
+            "subscribed_contracts": len(subscribed) if details is not None else None,
+            "runtime_callback_contracts_as_of_sample": len(callback_receipt) if callback_receipt else None,
+            "late_callbacks_in_sampled_spans": late_by_product[product] if late_spans else None,
+            "persisted_callback_contracts": len(observed) if status == "read" else None,
+            "continuous_valid_bar_contracts": len(valid) if status == "read" else None,
+            "published_missing_from_targets": sorted(published - run_targets[product]) if runs and reference else None,
+            "targets_absent_from_publication": sorted(run_targets[product] - published) if runs and reference else None,
+            "targets_without_subscription_confirmation": sorted(run_targets[product] - subscribed) if details is not None else None,
+            "targets_without_persisted_callbacks": sorted(run_targets[product] - observed) if status == "read" else None,
+            "targets_without_continuous_valid_bar": sorted(run_targets[product] - valid) if status == "read" else None,
+            "buckets": fraction(len(by_product[product]) if status == "read" else None, len(buckets),
+                                "sealed product-specific continuous natural 15s buckets"),
+            "maximum_commit_gap_us": max((maximum_gap(commits[product], a, b)
+                                           for a, b in windows[product]), default=None),
+            "futures_contracts": contract_stats if product in FUTURES else {},
+            "option_months": months,
+        }
+    report = {"status": status, "watermark": watermark if status == "read" else None,
+              "published_listing": authority, "runs": dict(run_counts), "phases": dict(phase_counts),
+              "instrument_status_sample_us": detail_sample["ctp"]["heartbeat_us"] if detail_sample else None,
+              "instrument_late_counter_spans": late_spans,
+              "market_run_provenance": [r["run_id"] for r in runs], "products": result,
+              "continuous_bar_count": sum(c["continuous_valid_bars"] for c in products.values()),
+              "maximum_commit_gap_us": max((maximum_gap(all_commits, a, b)
+                                             for a, b in windows["IF"]), default=None),
+              "canonical_duplicate_identity": "prevented by Raw v2 unique constraint",
+              "identical_callback_duplicates": "UNKNOWN from aggregated Raw v2",
+              "post_close_by_run": old_after_close}
+    return report, list(availability.items())
+
+
+def interval_intersection(left, right):
+    """Intersect two sorted, nonoverlapping half-open interval lists."""
+    i = j = 0
+    while i < len(left) and j < len(right):
+        a, b = left[i]
+        c, d = right[j]
+        if max(a, c) < min(b, d):
+            yield max(a, c), min(b, d)
+        i += b <= d
+        j += d <= b
+
+
+def stock_cross_section(batches, symbols, tick, points, interval):
+    quotes = defaultdict(list)
+    minutes = defaultdict(set)
+    all_batches = 0
+    for batch in batches:
+        valid = batch["valid_quotes"]
+        if len(symbols) == 5:
+            all_batches += set(symbols) <= valid.keys()
+        for symbol, (source, _) in valid.items():
+            source *= 1000
+            commit = batch["committed_ms"] * 1000
+            quotes[symbol].append((source, commit))
+            minutes[source // MINUTE * MINUTE].add(symbol)
+    maximum_age = stale_after_ms(interval * 1000) * 1000
+    section = []
+    for when in points:
+        selected = {}
+        for symbol in symbols:
+            candidates = ((source, commit) for source, commit in quotes[symbol]
+                          if commit <= when and 0 <= when - source <= maximum_age)
+            selected[symbol] = max(candidates, default=None)
+        missing = [symbol for symbol, quote in selected.items() if quote is None]
+        section.append({"as_of": stamp(when), "missing": missing, "eligible_symbols": len(symbols),
+                        "complete": len(symbols) == 5 and not missing})
+    intersection = None
+    for symbol in symbols:
+        intervals = [(max(source, commit), min(source + maximum_age, commit + (interval + 8) * SECOND))
+                     for source, commit in quotes[symbol]]
+        available = merged(intervals, 0, 2**63 - 1)
+        intersection = available if intersection is None else list(interval_intersection(intersection, available))
+    return {
+        "five_valid_batch_count": all_batches if len(symbols) == 5 else None,
+        "five_complete_minutes": sum(set(symbols) <= minutes[bucket] for bucket in tick)
+        if len(symbols) == 5 else None,
+        "as_of": section,
+        "as_of_full": fraction(sum(row["complete"] for row in section) if len(symbols) == 5 else None,
+                              len(section), "all five source and commit times <= research time and fresh"),
+        "as_of_symbol_cells": fraction(sum(len(symbols) - len(row["missing"]) for row in section),
+                                      len(section) * len(symbols), "eligible symbol/time cells"),
+    }, quotes, intersection if len(symbols) == 5 else []
+
+
+def stock_report(directory, day, periods, start, end, cutoff, selected_run, as_of, expected_symbols, interval):
+    day_id = day.strftime("%Y%m%d")
+    data = stock_evidence(directory, day_id, start, until=cutoff, run_id=selected_run, timeline=True,
+                          request_before=end, interval_seconds=interval)
+    windows = clip(periods, start, end)
+    interval_us = interval * SECOND
+    expected = sum((b - a) // interval_us for a, b in windows)
+    ticks = {minute for a, b in windows
+             for minute in range((a + MINUTE - 1) // MINUTE * MINUTE, b - MINUTE + 1, MINUTE)}
+    if data["status"] != "read":
+        return {"status": data["status"], "expected_requests": expected, "runs": [],
+                "watermark": None, "csv": {"status": "unavailable"}}, [], []
+    segments = data["segments"]
+    scopes = {tuple(segment["configured_symbols"]) for segment in segments}
+    symbols = list(next(iter(scopes))) if len(scopes) == 1 else list(expected_symbols)
+    batches = [batch for batch in data["timeline"]
+               if any(a <= batch["requested_ms"] * 1000 < b for a, b in windows)]
+    for batch in batches:
+        batch["reserved"] = True
+    confirmed = [batch for batch in batches if batch["outcome"] not in ("reserved", "interrupted")]
+    successful = [b for b in confirmed if 200 <= (b["http_status"] or 0) < 300]
+    crossed, quotes, five_availability = stock_cross_section(
+        batches, symbols, ticks, as_of if as_of else sorted(ticks), interval)
+    outcome_counts = Counter(b["outcome"] for b in batches)
+    status_counts = Counter(str(b["http_status"]) for b in confirmed if b["http_status"] is not None)
+    availability, continuity = [], []
+    for a, b in windows:
+        subset = [batch for batch in batches if a <= batch["requested_ms"] * 1000 < b]
+        eligible_terminal = [(source * 1000, item["committed_ms"] * 1000)
+                             for item in subset for source, _ in item["valid_quotes"].values()
+                             if item["committed_ms"] * 1000 <= b]
+        fresh = any(max(source, commit) <= b <= min(source + stale_after_ms(interval * 1000) * 1000,
+                                                   commit + (interval + 8) * SECOND)
+                    for source, commit in eligible_terminal)
+        gate, intervals = stock_timeline(
+            subset, [{"observed_us": point, "stock": {"interval_seconds": interval, "symbols": symbols}}
+                     for point in (a, b)], {"source_fresh": fresh, "source_available": fresh})
+        del gate["batches"]
+        availability.extend(merged(intervals, a, b))
+        continuity.append(dict(gate, start_us=a, end_us=b))
+    valid_observations = sum(len(batch["valid_quotes"]) for batch in batches)
+    raw_known = all(b["response_row_count"] is not None for b in confirmed if b["outcome"] == "ok")
+    valid_new = sum(new for batch in batches for _, new in batch["valid_quotes"].values())
+    quality = Counter()
+    for segment in segments:
+        for symbol in segment["symbols"].values():
+            quality.update(symbol["quality_counts"])
+    by_symbol = {}
+    for symbol in symbols:
+        facts = quotes[symbol]
+        high = steps = 0
+        for source, _ in facts:
+            steps += 0 < high < source
+            high = max(source, high)
+        by_symbol[symbol] = {
+            "valid": fraction(len(facts), expected, "expected requests in elapsed continuous sessions"),
+            "source_advances_after_initial": steps,
+            "last_source_us": high or None,
+            "maximum_commit_gap_us": max((maximum_gap((commit for _, commit in facts), a, b)
+                                          for a, b in windows), default=None),
+        }
+    completed = [batch["id"] for batch in confirmed]
+    match_ids = {batch["id"] for batch in batches}
+    matches = [
+        reconcile_stock(directory.parent, day_id, lower_batch=ids[0] - 1, upper_batch=ids[-1])
+        for _, group in groupby(enumerate(completed), key=lambda item: item[1] - item[0])
+        if (ids := [batch_id for _, batch_id in group])
+    ]
+    csv_totals = Counter()
+    for check in matches:
+        csv_totals.update({key: check.get(key, 0) for key in
+                           ("csv_rows", "sqlite_rows", "missing_rows", "extra_rows")})
+    csv = {"status": ("matched" if all(check["status"] == "matched" for check in matches)
+                      else "mismatch" if any(check["status"] == "mismatch" for check in matches)
+                      else "unavailable") if matches else "no_completed_batch",
+           **csv_totals, "completed_batch_ranges": len(matches)}
+    return {
+        "status": "read", "runs": sorted({seg["run_id"] for seg in segments}), "symbols": by_symbol,
+        "stable_symbol_scope": len(scopes) == 1 and (not expected_symbols or set(symbols) == set(expected_symbols)),
+        "watermark": {"batch_id": max(match_ids, default=None), "completed_batch_id": max(completed, default=None),
+                      "committed_ms": max((b["committed_ms"] for b in confirmed), default=None)},
+        "csv": csv, "expected_requests": expected,
+        "reservation": fraction(len(batches), expected, "expected requests in elapsed continuous sessions"),
+        "confirmation": fraction(len(confirmed), len(batches), "reserved requests"),
+        "http_success": fraction(len(successful), len(confirmed), "confirmed requests"),
+        "outcomes": dict(outcome_counts), "http_statuses": dict(status_counts), "qualities": dict(quality),
+        "raw_response_rows": sum(b["response_row_count"] or 0 for b in confirmed) if raw_known else None,
+        "valid_observations": valid_observations, "valid_new_observations": valid_new,
+        "both_source_continuity_inputs": continuity,
+        "five_valid_batches": fraction(crossed["five_valid_batch_count"], len(batches), "reserved batches"),
+        "five_valid_batches_expected": fraction(crossed["five_valid_batch_count"], expected, "expected requests"),
+        "five_source_minutes": fraction(crossed["five_complete_minutes"], len(ticks), "elapsed natural source minutes"),
+        "strict_as_of": crossed["as_of_full"], "strict_as_of_symbol_cells": crossed["as_of_symbol_cells"],
+        "strict_as_of_points": crossed["as_of"],
+    }, availability, five_availability
+
+
+def runtime_report(directory, start, end, cutoff, observations, selected_run, active_windows=()):
+    path = directory / "collector-runtime.sqlite"
+    if path.is_symlink() or not path.is_file():
+        return {"status": "unavailable", "events": []}
+    try:
+        from data_provider.runtime_status import RUNTIME_SCHEMA_FINGERPRINT, _schema_fingerprint
+
+        runs, rows = [], []
+        for left in range(start // BAR * BAR, end, 3600 * SECOND):
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA query_only=ON")
+                deadline = clock.monotonic() + .3
+                db.set_progress_handler(lambda: int(clock.monotonic() > deadline), 1000)
+                db.execute("BEGIN")
+                if left == start // BAR * BAR:
+                    if _schema_fingerprint(db) != RUNTIME_SCHEMA_FINGERPRINT:
+                        raise ValueError("runtime schema")
+                    runs = [dict(row) for row in db.execute("""
+                        SELECT run_id,started_us,CASE WHEN ended_us<=? THEN ended_us END AS ended_us,
+                               CASE WHEN ended_us<=? THEN terminal_state END AS terminal_state
+                        FROM runs WHERE started_us<? AND (ended_us IS NULL OR ended_us>=?)
+                        AND (? IS NULL OR run_id=?) ORDER BY started_us
+                        """, (cutoff, cutoff, end, start, selected_run, selected_run))]
+                rows.extend(dict(row) for row in db.execute("""
+                    SELECT run_id,interval_start_us,interval_end_us,observed_us,connected,logged_in,
+                           target_count,subscribed_count,tick_count,market_bar_count
+                    FROM runtime_snapshots WHERE interval_start_us>=? AND interval_start_us<?
+                    AND observed_us<=? AND (? IS NULL OR run_id=?) ORDER BY interval_start_us,observed_us
+                    """, (left, min(end, left + 3600 * SECOND), cutoff, selected_run, selected_run)))
+    except READ_ERRORS:
+        return {"status": "unavailable", "events": []}
+    events = []
+    previous = None
+    for row in rows:
+        state = (row["run_id"], row["connected"], row["logged_in"],
+                 row["target_count"], row["subscribed_count"])
+        interval = row["interval_start_us"]
+        if previous:
+            earlier, old_state = previous
+            if interval > earlier + BAR:
+                events.append({"type": "history_gap", "start_us": earlier + BAR, "end_us": interval,
+                               "cause": "UNKNOWN"})
+            if old_state != state:
+                events.append({"type": "runtime_state_change", "observed_us": row["observed_us"],
+                               "previous": old_state, "current": state})
+        previous = interval, state
+    fields = ("late_callbacks", "invalid_trading_day", "invalid_event_time", "event_time_regressions")
+    last, counters = {}, Counter()
+    counter_windows = []
+    for sample in observations:
+        ctp = sample.get("ctp") or {}
+        run = ctp.get("run_id")
+        if not run or not ctp.get("heartbeat_current") or selected_run and run != selected_run:
+            continue
+        if run in last:
+            old = last[run]
+            if all(type(ctp.get(key)) is int and type(old.get(key)) is int and ctp[key] >= old[key] for key in fields):
+                counters.update({key: ctp[key] - old[key] for key in fields})
+                counter_windows.append((old["heartbeat_us"], ctp["heartbeat_us"], run))
+        last[run] = ctp
+    eligible = {bucket for a, b in active_windows
+                for bucket in range((a + BAR - 1) // BAR * BAR, b - BAR + 1, BAR)}
+    observed = {row["interval_start_us"] for row in rows}
+    return {"status": "read", "runs": runs, "events": events,
+            "continuous_history_coverage": fraction(len(eligible & observed), len(eligible),
+                                                      "complete elapsed Runtime receive-time windows"),
+            "snapshots": len(rows), "ticks": sum(row["tick_count"] for row in rows),
+            "bars_committed": sum(row["market_bar_count"] for row in rows),
+            "first_interval_us": rows[0]["interval_start_us"] if rows else None,
+            "last_interval_us": rows[-1]["interval_end_us"] if rows else None,
+            "snapshot_watermark_us": max((r["observed_us"] for r in rows), default=None),
+            "counter_delta_in_observed_spans": dict(counters) if counter_windows else None,
+            "counter_spans_by_run": [{"run": run, "start_us": min(a for a, _, _ in group),
+                                      "end_us": max(b for _, b, _ in group)}
+                                     for run in last
+                                     if (group := [row for row in counter_windows if row[2] == run])]}

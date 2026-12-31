@@ -5,9 +5,11 @@
 | 当前交付范围 | 工程与运行事实 | 待验或待实现 |
 |---|---|---|
 | WSL Docker 部署 | Compose 通过一个正式容器提供 Collector、Query、Dashboard、Universe 和独立股票采集进程；运行目录与端口可独立于原生服务。Windows 浏览器、真 Docker Engine、空闲及 TEST DOUBLE 证据按部署版本留在 [WP1](https://github.com/ougachakaaa/derivatives_monitor/issues/2) | 真实 CTP 行情和目标低配环境的容量 |
-| CTP 股指全合约 | 正式范围按 [MVP](mvp.md)；[WP2](https://github.com/ougachakaaa/derivatives_monitor/issues/3) 记录官方清单、实际目标、实盘登录与订阅回执，分别给出自动刷新与 TEST DOUBLE 验证 | 盘中真实回调、15 秒 Bar 持续落盘和全链独立完整性依据 |
+| CTP 股指全合约 | 正式范围按 [MVP](mvp.md)；[WP2](https://github.com/ougachakaaa/derivatives_monitor/issues/3) 记录官方清单、实际目标、实盘登录与订阅回执，分别给出自动刷新与 TEST DOUBLE 验证 | [M1 正式审计](https://github.com/ougachakaaa/derivatives_monitor/issues/9#issuecomment-8243807754) 已取得当日公布七品种的持续实盘落盘证据，期权全挂牌独立完整性和多日稳定性待验 |
 | 股票采集与状态 | TickFlow 样本服务、独立日库、只读 CLI 与按日 CSV，范围见[股票采集契约](../stock_collector/CONTRACT.md) | 双源持续真实落盘以 [WP4](https://github.com/ougachakaaa/derivatives_monitor/issues/5) 当轮证据为准；监控工作台、批量归档和回读归入 M2 |
 | Raw v2 下游读取 | Collector 提交 v2 `market_bars`；Query 可发现日库，现行 `/api/summary` 和 `/api/snapshots` 仍通过 Data Provider 的 v1 schema 校验 | [WP5](https://github.com/ougachakaaa/derivatives_monitor/issues/6) 对齐 [HTTP 契约](contracts/read-path.md) 的 `/api/market-bars`，迁移汇总、Market Frame 和 Skew provenance，并验证 Dashboard 诊断读取 |
+
+WSL 长期试运行入口见[宿主观察](operations.md#wsl-宿主运行观察)。M2 三个完整交易日联合审查及目标规格实测仍待验。
 
 ## 既有单月 Skew 验收
 

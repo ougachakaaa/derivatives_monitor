@@ -248,7 +248,7 @@ def ctp_evidence(store, day, since, runtime, listing, **window):
 
 def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_batch=None,
                    lower_request_batch=0, upper_completed_batch=None, lower_quote=0, upper_quote=None,
-                   current=None, timeline=False):
+                   current=None, timeline=False, run_id=None, request_before=None, interval_seconds=None):
     path = directory / (day + ".sqlite")
     result = {"db_bytes": size(path), "wal_bytes": size(path.with_name(path.name + "-wal")),
               "symbols": {}, "segments": []}
@@ -267,10 +267,13 @@ def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_ba
                 LEFT JOIN quotes q ON q.id=o.quote_id
                 WHERE b.id>? AND b.id<=? AND b.requested_ms<=?
                   AND (b.requested_ms>=? OR b.committed_ms>=?)
+                  AND (? IS NULL OR b.run_id=?)
+                  AND (? IS NULL OR b.requested_ms<?)
                 ORDER BY b.id,o.symbol
                 """, (lower_batch, upper_batch if upper_batch is not None else 2**63 - 1,
                       until // 1000 if until is not None else 2**63 - 1,
-                      (since + 999) // 1000, (since + 999) // 1000))
+                      (since + 999) // 1000, (since + 999) // 1000, run_id, run_id,
+                      request_before, (request_before + 999) // 1000 if request_before is not None else None))
             for batch_id, items in groupby(rows, key=lambda row: row["id"]):
                 items = list(items)
                 batch = items[0]
@@ -324,7 +327,7 @@ def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_ba
                             report["observations"]["missing_observation"] += 1
                         continue
                     receive, commit, source = row["received_ms"], row["committed_ms"], row["source_ms"]
-                    interval = current.get("interval_seconds") if key == current_scope else None
+                    interval = current.get("interval_seconds") if key == current_scope else interval_seconds
                     quality = observation_quality(row, day, interval)
                     disposition = row["disposition"]
                     valid = (http_ok and outcome == "ok" and usable_quote(row["last_price"], quality)
