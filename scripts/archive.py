@@ -265,7 +265,8 @@ def cleanup(args, day, revision, now):
         if latest(ArchiveSource(args.store), day) != revision:
             return dict(outcome, reason='newer_revision_present', candidate_paths=[])
         outcome['candidate_paths'] = []
-        if manifest['stage'] != 'reviewed' or outcome['partial']:
+        if (manifest['stage'] != 'reviewed' or outcome['partial']
+                or manifest['deployment'].get('observation_session_state') in ('ambiguous', 'unbound')):
             return dict(outcome, reason='provisional_or_necessary_source_unresolved')
         try:
             check_receipt(args.receipts, day, revision, archive, now)
@@ -404,6 +405,7 @@ def parser():
             command.add_argument('--source-root', type=Path, required=name != 'list')
         if name in ('create', 'cleanup'):
             command.add_argument('--observer-dir', type=Path)
+            command.add_argument('--observer-session', help='session ID, m1-pilot, or auto')
             command.add_argument('--collection-revision')
             command.add_argument('--image')
             command.add_argument('--calendar-bound', action='store_true')
@@ -435,6 +437,9 @@ def main(argv=None):
             return 0 if estimate['status'] == 'estimated' else 3
         days = dates(args)
         if args.action in ('create', 'cleanup'):
+            if args.observer_session and not args.observer_dir:
+                from scripts.observation_session import ROOT
+                args.observer_dir = ROOT
             independent(args.source_root, args.store)
             if args.observer_dir:
                 independent(args.observer_dir, args.store)

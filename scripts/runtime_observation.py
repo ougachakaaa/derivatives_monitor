@@ -16,9 +16,12 @@ from scripts.observation_audit import (
     interval_intersection, merged, runtime_report, stamp, stock_periods, stock_report, us)
 from scripts.observation_host import lock, observe, read_records, resource_report, schedule
 from scripts.observation_identity import assess_identity
+from scripts.observation_session import (
+    LEGACY, ROOT as SESSION_ROOT, day_for, full_date, owns_date, require_writable,
+    session_metadata, session_path)
 
 REPORT_SCHEMA = 2
-DEFAULT_CONFIG = Path.home() / ".local/state/derivatives-monitor/observation/config.json"
+DEFAULT_CONFIG = SESSION_ROOT / "config.json"
 
 
 def read_config(path):
@@ -29,7 +32,23 @@ def read_config(path):
         raise ValueError("observation output overlaps with formal deployment")
     if not 7 <= config["interval_seconds"] <= 7200 or len(set(config["symbols"])) != 5:
         raise ValueError("observation requires the configured five-symbol scope")
+    meta = session_metadata(config["state"])
+    if config.get("session_id") != (meta["id"] if meta and meta["id"] != LEGACY else None):
+        raise ValueError("observation configuration and session do not match")
+    if meta:
+        if path.resolve() != config["state"] / "config.json":
+            raise ValueError("registered sessions require their original configuration")
+        config["session"] = meta
     return config
+
+
+def report_scope(config, kind):
+    scope = {"kind": kind, "project": config["project"], "service": config["service"],
+             "image_sha": config["image_sha"], "collection_revision": config.get("collection_revision"),
+             "symbols": sorted(config["symbols"]), "interval_seconds": config["interval_seconds"]}
+    if "session_id" in config:
+        scope["session_id"] = config["session_id"]
+    return scope
 
 
 def evidence_for(config, day, cutoff):
@@ -38,6 +57,8 @@ def evidence_for(config, day, cutoff):
     samples = [row for row in read_records(paths[0])
                if row.get("captured_through_us", row["observed_us"]) <= cutoff]
     events = [row for row in read_records(paths[1]) if row.get("at_us", row.get("end_us", 0)) <= cutoff]
+    if "session_id" in config and any(row.get("session_id") != config["session_id"] for row in (*samples, *events)):
+        raise ValueError("foreign evidence in observation session")
     return samples, events, sum(len(json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode()) + 1
                                 for row in (*samples, *events))
 
@@ -197,19 +218,30 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
     right = min(cutoff, next_midnight if end is None else end)
     if not midnight <= left <= right <= next_midnight:
         raise ValueError("audit window must fall within the requested date and cutoff")
+    requested_left, requested_right = left, right
+    meta = config.get("session")
+    maintenance = bool(meta and not full_date(meta, day))
+    if meta:
+        if not owns_date(meta, day):
+            raise ValueError("date is outside the observation session")
+        left = max(left, meta["started_us"])
+        right = min(right, meta["ended_us"] or right)
+        if left > right:
+            raise ValueError("audit window excludes the observation session")
+    data_cutoff = min(cutoff, meta["ended_us"]) if meta and meta["ended_us"] is not None else cutoff
     root = config["deployment_root"]
-    samples, events, evidence_bytes = evidence_for(config, day, cutoff)
+    samples, events, evidence_bytes = evidence_for(config, day, data_cutoff)
     samples_in_window = [row for row in samples if left <= row["observed_us"] <= right]
     if any(not left <= point <= right for point in as_of):
         raise ValueError("as-of points must be within the requested window")
-    active = clip(continuous(calendar, "IF"), left, min(right, cutoff - GRACE))
-    ctp, ctp_availability = ctp_report(root / "data", day, calendar, left, right, cutoff,
-                                       ctp_run, samples_in_window, windowed)
-    runtime = runtime_report(root / "data", left, right, cutoff, samples_in_window, ctp_run, active,
+    active = clip(continuous(calendar, "IF"), left, min(right, data_cutoff - GRACE))
+    ctp, ctp_availability = ctp_report(root / "data", day, calendar, left, right, data_cutoff,
+                                       ctp_run, samples_in_window, windowed or maintenance)
+    runtime = runtime_report(root / "data", left, right, data_cutoff, samples_in_window, ctp_run, active,
                              instrument_incidents=ctp["subscription_issues"])
     stock_windows = stock_periods(day, calendar)
     stock, stock_availability, stock_cross = stock_report(
-        root / "stock-data", day, stock_windows, left, right, cutoff, stock_run,
+        root / "stock-data", day, stock_windows, left, right, data_cutoff, stock_run,
         as_of, config["symbols"], config["interval_seconds"])
     shared = list(interval_intersection(clip(continuous(calendar, "IF"), left, right),
                                         clip(stock_windows, left, right)))
@@ -248,13 +280,11 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
         if outcome == "PASS":
             outcome = "WARN"
     result = {"schema": REPORT_SCHEMA, "observer_revision": config["revision"], "date": day.strftime("%Y%m%d"),
-              "scope": {"kind": "window" if windowed or ctp_run or stock_run or as_of or live_samples else "daily",
-                        "project": config["project"], "service": config["service"],
-                        "image_sha": config["image_sha"], "collection_revision": config.get("collection_revision"),
-                        "symbols": sorted(config["symbols"]), "interval_seconds": config["interval_seconds"]},
+              "scope": report_scope(config, "window" if windowed or ctp_run or stock_run
+                                    or as_of or live_samples else "daily"),
               "identity": identity, "listing_refresh_errors": list(listing_errors.values()),
               "host_evidence_sha256": evidence_digest(samples, events),
-              "timezone": "Asia/Shanghai", "window_start": stamp(left), "window_end": stamp(right),
+              "timezone": "Asia/Shanghai", "window_start": stamp(requested_left), "window_end": stamp(requested_right),
               "sampled_observer_revisions": sorted({row["observer_revision"] for row in samples_in_window}),
               "cutoff": stamp(cutoff), "cutoff_us": cutoff, "ctp_run_filter": ctp_run,
               "stock_run_filter": stock_run, "calendar": calendar, "full_trading_session_elapsed": fully_elapsed,
@@ -273,6 +303,11 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
               "events": events, "ctp": ctp, "stock": stock, "runtime": runtime, "dual": dual,
               "resources": resource_report(samples_in_window, evidence_bytes), "quality": outcome,
               "manual_review": sorted(set(issues))}
+    if maintenance:
+        result["session_coverage"] = "maintenance"
+        result["manual_review"] = sorted({*result["manual_review"], "observation_session_boundary"})
+        if result["quality"] != "FAIL":
+            result["quality"] = "UNKNOWN"
     result["complete_observation_day"] = complete_day(result)
     if result["quality"] == "PASS" and result["complete_observation_day"] and not persisted_progress(result):
         result["quality"] = "UNKNOWN"
@@ -316,6 +351,10 @@ def render_day(report):
                 f"股票水位 `{format_watermark(stock['watermark'])}`，"
                 f"Runtime 水位 `{observed_time(runtime.get('snapshot_watermark_us'))}`。\n"
                 f"- 调度样本 {fmt(report['observation_slots'])}。状态或恢复事件 {len(report['events'])} 条。\n\n")
+    if session_id := report["scope"].get("session_id"):
+        identity = f"- 观察批次 `{session_id}`。\n" + identity
+    if report.get("session_coverage") == "maintenance":
+        heading += "该日期包含部署维护边界，按部分观察日呈现。\n\n"
     table = ["| 品种 | 有效连续 Bar | 15 秒桶 | 官方公布 | 目标 | 订阅 | 有效 Bar 合约 |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for product, group in ctp["products"].items():
@@ -459,7 +498,8 @@ def report_readable(report):
 
 def complete_day(report):
     day = parse_day(report["date"])
-    return (report["scope"]["kind"] == "daily" and report["full_trading_session_elapsed"]
+    return (report["scope"]["kind"] == "daily" and report.get("session_coverage") != "maintenance"
+            and report["full_trading_session_elapsed"]
             and report["cutoff_us"] >= at(day, 16) and report["identity"]["status"] == "PASS"
             and report["observation_slots"]["ratio"] == 1
             and report["runtime"].get("continuous_history_coverage", {}).get("ratio") == 1
@@ -505,11 +545,17 @@ def validate_evidence(config, day, report, cutoff, stage):
             or report["ctp_run_filter"] is not None or report["stock_run_filter"] is not None
             or not is_digest(report["observer_revision"], 40)):
         raise ValueError("report identity or time scope mismatch")
-    expected = {"kind": "daily", "project": config["project"], "service": config["service"],
-                "image_sha": config["image_sha"], "collection_revision": config["collection_revision"],
-                "symbols": sorted(config["symbols"]), "interval_seconds": config["interval_seconds"]}
+    expected = report_scope(config, "daily")
     if report["scope"] != expected:
         raise ValueError("report deployment or stock scope mismatch")
+    meta = config.get("session") if "session_id" in config else None
+    # Sealing later may change date ownership, but cannot rewrite a published report.
+    started_on_day = bool(meta and meta["started_us"] > at(day, 0))
+    if meta and (report["observer_revision"] != config["revision"]
+                 or not owns_date(meta, day) or captured < meta["started_us"]
+                 or meta["ended_us"] is not None and captured > meta["ended_us"]
+                 or report.get("session_coverage") != ("maintenance" if started_on_day else None)):
+        raise ValueError("report outside its observation session")
     identity = report["identity"]
     deployments = identity["deployments"]
     if identity["status"] == "PASS" and (len(deployments) != 1
@@ -542,8 +588,9 @@ def validate_evidence(config, day, report, cutoff, stage):
     if report["host_evidence_sha256"] != evidence_digest(samples, events):
         raise ValueError("original observation evidence changed or unavailable")
     end = min(captured, at(day + timedelta(days=1), 0))
-    the_day = [sample for sample in samples if at(day, 0) <= sample["observed_us"] <= end]
-    slots = {slot for slot in required_observation_slots(day, report["calendar"]) if slot < end}
+    beginning = max(at(day, 0), meta["started_us"]) if meta else at(day, 0)
+    the_day = [sample for sample in samples if beginning <= sample["observed_us"] <= end]
+    slots = {slot for slot in required_observation_slots(day, report["calendar"]) if beginning <= slot < end}
     measured = assess_identity(config, day, the_day, report["ctp"], report["stock"], report["runtime"], slots)
     if encode(measured) != encode(identity):
         raise ValueError("reported formal identity does not match observation evidence")
@@ -667,6 +714,7 @@ def publish_day(config, report, stage, attempted_us):
     state = config["state"]
     output = report_directory(state, day)
     with lock(state, ".publish-lock"):
+        require_writable(config, attempted_us, day, report["cutoff_us"])
         past, errors = history(config, day, attempted_us)
         previous, old = latest_readable(past)
         existing, _ = latest_readable(past, stage)
@@ -759,6 +807,13 @@ def summarize_day(config, day, cutoff):
             issues.add("newer_report_revision_unverified")
         report["quality"] = "FAIL" if failure or report["quality"] == "FAIL" else "UNKNOWN"
         report["manual_review"] = sorted(issues)
+    if (meta := config.get("session")) and not full_date(meta, day):
+        report["session_coverage"] = "maintenance"
+        report["complete_observation_day"] = report["reliability_accepted"] = False
+        report["manual_review"] = sorted({*report["manual_review"], "observation_session_boundary"})
+        if report["quality"] != "FAIL":
+            current.setdefault("selected_quality", report["quality"])
+            report["quality"] = "UNKNOWN"
     report["historical_evidence"] = {
         "selected": selected, "current_read": current, "validation_errors": errors,
         "legacy_reports_require_revalidation": any((legacy / (stage + ".json")).exists()
@@ -804,6 +859,10 @@ def partial_projection(report):
 def summaries(config, first, last, cutoff):
     days, longest, streak, stable = [], 0, 0, None
     reliable, longest_reliable, accepted_identity = 0, 0, None
+    meta = config.get("session")
+    first = max(first, day_for(meta["started_us"])) if meta else first
+    if meta and meta["ended_us"] is not None:
+        last = min(last, day_for(meta["ended_us"] - 1))
     day = first
     while day <= last:
         report = summarize_day(config, day, cutoff)
@@ -845,6 +904,7 @@ def summaries(config, first, last, cutoff):
             d["resources"]["docker_log_file_bytes"] for d in days) else "reported separately",
     }
     return {"schema": REPORT_SCHEMA, "timezone": "Asia/Shanghai", "cutoff": stamp(cutoff),
+            **({"session": {key: meta[key] for key in ("id", "label", "started_us", "ended_us")}} if meta else {}),
             "reliability_accepted_days": sum(day["reliability_accepted"] for day in days),
             "current_consecutive_reliability_days": reliable,
             "longest_consecutive_reliability_days": longest_reliable,
@@ -857,6 +917,7 @@ def summaries(config, first, last, cutoff):
 
 
 def reconcile(config, day, stage, cutoff, now, *, skip_completed=False):
+    require_writable(config, now, day, cutoff)
     if skip_completed:
         records, errors = history(config, day, now)
         existing, _ = latest_readable(records, stage)
@@ -882,12 +943,14 @@ def auto(config, now):
     scheduled = {(yesterday, "close"), (yesterday, "review"), (today, "close")}
     failed = False
     with lock(state, ".report-lock"):
+        require_writable(config, attempted_us)
+        meta = config.get("session")
         for path in pending.glob("*.json"):
             if match := re.fullmatch(r"([0-9]{8})-(close|review)", path.stem):
                 scheduled.add((parse_day(match[1]), match[2]))
         for day, stage in sorted(scheduled):
             cutoff = stage_cutoff(day, stage)
-            if cutoff > attempted_us:
+            if cutoff > attempted_us or meta and (not owns_date(meta, day) or cutoff < meta["started_us"]):
                 continue
             marker = pending / f"{day:%Y%m%d}-{stage}.json"
             try:
@@ -919,7 +982,9 @@ def parse_stamp(raw):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--config", type=Path)
+    selection.add_argument("--session", help="session ID, m1-pilot, or active")
     parser.add_argument("--require-read-only", action="store_true",
                         help="Require a read-only formal mount inside the systemd service")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -945,7 +1010,11 @@ def main():
         subparser.add_argument("--output", type=Path, help="Output stem. Creates .json and .md")
     args = parser.parse_args()
     try:
-        config = read_config(args.config)
+        selector = args.session
+        if selector == "active" or selector is None and args.config is None and (SESSION_ROOT / "active-session").exists():
+            selector = (SESSION_ROOT / "active-session").read_text().strip()
+        path = session_path(SESSION_ROOT, selector) / "config.json" if selector else args.config or DEFAULT_CONFIG
+        config = read_config(path)
         if args.require_read_only:
             root = config["deployment_root"]
             if not all(os.statvfs(path).f_flag & os.ST_RDONLY
@@ -962,6 +1031,7 @@ def main():
         if cutoff > us(now):
             parser.error("cutoff must not be in the future")
         if args.command == "reconcile":
+            require_writable(config, us(now), args.date)
             nominal = stage_cutoff(args.date, args.stage)
             cutoff = args.cutoff if args.cutoff is not None else nominal
             if not nominal <= cutoff <= us(now):
@@ -991,8 +1061,13 @@ def main():
                         f"容量估算 `{report['capacity']}`。\n\n" +
                         "\n".join(render_day(day) for day in report["days"]))
             output = config["state"] / "manual" / f"{args.first:%Y%m%d}-{args.last:%Y%m%d}"
+        if (meta := config.get("session")) and meta["ended_us"] is not None and args.output is None:
+            output = Path.home() / ".local/state/derivatives-monitor/observation-exports" / meta["id"] / output.name
         output = args.output or output
         root = config["deployment_root"]
+        if (meta and meta["ended_us"] is not None
+                and (output.resolve() == config["state"] or config["state"] in output.resolve().parents)):
+            parser.error("output must not alter sealed session evidence")
         if output.resolve() == root or root in output.resolve().parents:
             parser.error("output must be outside the formal deployment")
         target_json, target_md = (Path(str(output) + suffix) for suffix in (".json", ".md"))

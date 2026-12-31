@@ -1,5 +1,6 @@
 """TEST DOUBLE regression for the host observer and daily quality reports."""
 from contextlib import closing
+from types import SimpleNamespace
 from datetime import date, datetime, timedelta
 import fcntl
 import hashlib
@@ -14,11 +15,13 @@ from unittest.mock import patch
 
 from data_provider.market_calendar import ZONE
 from data_provider.tests.runtime_fixture import create_runtime_schema
+from scripts.archive_collect import configured_observer, observer_source
+from scripts.observation_session import install, seal
 from scripts.observation_audit import (BAR, SECOND, at, calendar_day, ctp_report, expected_buckets,
                                        runtime_report, subscription_issues)
 from scripts.observation_host import append, gap_event, observe, read_records, schedule, target_container
 from scripts.runtime_observation import (auto, main, make_report, partial_projection, publish_day, reconcile,
-                                         render_day, stamp, summaries)
+                                         read_config, render_day, stamp, summaries)
 from stock_collector.store import DayStore
 
 DAY = date(2026, 12, 31)
@@ -322,6 +325,8 @@ class ObservationTest(unittest.TestCase):
                                     "connected": live, "logged_in": live, "trading_day": day_id, "connections": 1},
                             "stock": {"run_id": stock_run, "heartbeat_current": True, "heartbeat_ms": slot // 1000},
                             "watermarks": {}})
+            if "session_id" in self.config:
+                records[-1]["session_id"] = self.config["session_id"]
             if boundary or subscription and slot in (at(day, 10), at(day, 10, 1)):
                 instruments = {code: ["subscribed", 0, 0, None] for code in CODES}
                 if subscription and slot >= at(day, 10):
@@ -382,6 +387,118 @@ class ObservationTest(unittest.TestCase):
             self.assertEqual(report["longest_consecutive_reliability_days"], 3)
             self.assertEqual(report["open_day_quality"], {"PASS": 3})
             self.assertEqual(report["days"][-1]["publication"]["stage"], "review")
+
+    def start_session(self, registry, session_id, start, *, image="sha256:" + "2" * 64,
+                      revision="e" * 40, label="Trial Run 01"):
+        state = install(registry, session_id, label, self.root, "test-double", image, revision,
+                        revision, "TEST DOUBLE", stamp(start), SYMBOLS, 60_000)
+        return read_config(state / "config.json")
+
+    def session_archive(self, registry, day, cutoff, *, session="auto", market_runs=(RUN,)):
+        settings = SimpleNamespace(observer_dir=registry, observer_session=session, source_root=self.root,
+                                   collection_revision=None, image=None)
+        state, config, issue = configured_observer(settings, day.strftime("%Y%m%d"))
+        if issue:
+            return "partial", "UNKNOWN", issue
+        folder = Path(tempfile.mkdtemp(dir=registry.parent))
+        deployment = dict(collection_revision=config["collection_revision"], image=config["image_sha"],
+                          observation_session_id=config["session"]["id"])
+        sources = {"stock": {"facts": {"runs": [SOURCE_RUN]}},
+                   "market": {"facts": {"runs": [{"run_id": run} for run in market_runs]}}}
+        result = observer_source(folder, state, day.strftime("%Y%m%d"), deployment,
+                                 config=config, cutoff=cutoff, sources=sources)
+        return result["state"], result["quality"], result.get("issues", [])
+
+    def test_release_sessions_preserve_pass_fail_and_archive_ownership(self):
+        self.formal_lock()
+        old = self.config
+        registry = old["state"]
+        registry.mkdir()
+        old_path = registry / "config.json"
+        old_path.write_text(json.dumps(old, default=str))
+        pass_day = date(2026, 12, 30)
+        for day in (pass_day, DAY):
+            with closing(self.full_day(day, bad_container=(day == DAY))):
+                result = make_report(old, day, at(day, 16))
+                self.assertEqual(result["quality"], "PASS" if day == pass_day else "FAIL")
+                publish_day(old, result, "close", at(day, 16))
+        original = {p: p.read_bytes() for p in registry.rglob("*") if p.is_file() and not p.name.startswith(".")}
+
+        maintenance = date(2027, 1, 1)
+        start = at(maintenance, 10)
+        seal(registry, at(maintenance, 9), self.process_started)
+        old = read_config(old_path)
+        self.assertEqual(self.session_archive(registry, pass_day, start)[:2], ("available", "PASS"))
+        self.assertEqual(self.session_archive(registry, DAY, start)[:2], ("partial", "FAIL"))
+        self.assertEqual(self.session_archive(registry, DAY, start, session="f" * 32)[2],
+                         "observation_session_date_mismatch")
+        with self.assertRaisesRegex(ValueError, "outside the active"):
+            auto(old, datetime.fromisoformat(stamp(start)))
+
+        new = self.start_session(registry, "f" * 32, start)
+        self.assertEqual(new, self.start_session(registry, "f" * 32, start))
+        with self.assertRaisesRegex(ValueError, "already belongs"):
+            self.start_session(registry, "f" * 32, start + SECOND)
+        with self.assertRaisesRegex(ValueError, "seal the previous"):
+            self.start_session(registry, "7" * 32, start + SECOND)
+        self.assertEqual(new["deployment_root"], old["deployment_root"])
+        self.config = new
+        self.process_started = start
+        auto(new, datetime.fromisoformat(stamp(at(maintenance, 16))))
+        self.assertFalse((new["state"] / "reports" / DAY_ID).exists())
+        self.assertEqual(self.session_archive(registry, maintenance, at(maintenance, 17))[2],
+                         "multiple_observation_sessions_for_date")
+        first = summaries(new, pass_day, maintenance, at(maintenance, 17))
+        self.assertEqual(first["current_consecutive_reliability_days"], 0)
+        self.assertEqual(first["days"][0]["session_coverage"], "maintenance")
+        self.assertFalse(first["days"][0]["complete_observation_day"])
+
+        next_day = date(2027, 1, 4)
+        next_close = at(next_day, 16)
+        review_time = at(date(2027, 1, 5), 8, 40)
+        with closing(self.full_day(next_day)):
+            close = make_report(new, next_day, next_close)
+            self.assertEqual(close["scope"]["session_id"], "f" * 32)
+            self.assertTrue(close["reliability_accepted"])
+            publish_day(new, close, "close", next_close)
+            publish_day(new, make_report(new, next_day, review_time), "review", review_time)
+        self.assertEqual(self.session_archive(registry, next_day, next_close)[:2], ("available", "PASS"))
+        self.assertEqual(self.session_archive(registry, next_day, next_close, market_runs=(RUN, SECOND_RUN)),
+                         ("partial", "UNKNOWN", ["archive_source_run_unverified"]))
+        new_reports = new["state"] / "reports/20270104/v2"
+        review = json.loads((new_reports / "review.json").read_text())
+        for journal in (new_reports / "history").glob("*.json"):
+            if json.loads(journal.read_text()) == review:
+                journal.unlink()
+                break
+        self.assertEqual(self.session_archive(registry, next_day, review_time)[:2], ("partial", "UNKNOWN"))
+        self.assertEqual(summaries(new, pass_day, next_day, review_time)["reliability_accepted_days"], 0)
+
+        seal(new["state"], review_time)
+        rolled_back = self.start_session(registry, "7" * 32, review_time + SECOND,
+                                         image=old["image_sha"], revision=old["collection_revision"],
+                                         label="Release 01 rollback")
+        self.assertEqual(rolled_back["deployment_root"], old["deployment_root"])
+        self.assertEqual(self.session_archive(registry, pass_day, review_time)[:2], ("available", "PASS"))
+        self.assertEqual(summaries(old, pass_day, DAY, review_time)["open_day_quality"], {"PASS": 1, "FAIL": 1})
+        self.assertEqual({p: p.read_bytes() for p in original}, original)
+        self.assertTrue((new["state"] / "observations/20270104/samples.jsonl").is_file())
+
+    def test_release_same_image_recreate_invalidates_session_identity(self):
+        self.formal_lock()
+        registry = self.config["state"]
+        self.config = self.start_session(registry, "f" * 32, self.process_started)
+        with closing(self.full_day(DAY)):
+            sample_path = self.config["state"] / "observations" / DAY_ID / "samples.jsonl"
+            samples = list(read_records(sample_path))
+            for sample in samples:
+                sample["container"]["id"] = "TEST DOUBLE replacement"
+            sample_path.unlink()
+            append(sample_path, samples)
+            result = make_report(self.config, DAY, at(DAY, 16))
+        self.assertFalse(result["reliability_accepted"])
+        self.assertEqual(result["quality"], "FAIL")
+        self.assertIn("formal_container_outside_session", result["identity"]["conflicts"])
 
     def test_revision_failed_read_corruption_legacy_and_real_late_data(self):
         self.formal_lock()

@@ -151,10 +151,13 @@ Collector 活跃但所查历史日已关闭且缺 sidecar 时，Query 按 [Read 
 
 ## WSL 宿主运行观察
 
-在审查版本的干净开发 worktree 上安装。参数取正式部署根、Compose 项目名和现运行镜像 ID。安装文件和证据各自位于用户目录，两个 user timer 彼此独立。
+在审查版本的干净开发 worktree 上安装。参数取正式部署根、Compose 项目名、Docker 实际本地镜像 ID、批次 ID 和名称。批次 ID 使用 UUID，两个 user timer 直接绑定该批次的配置。以下命令在首次激活时生成 ID，重装同一批次时沿用其 ID。
 
 ```bash
-./scripts/install_observation.sh "$HOME/.local/state/derivatives-monitor/wp1" derivatives-monitor "$image_sha"
+session_id=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+./scripts/install_observation.sh "$HOME/.local/state/derivatives-monitor/wp1" derivatives-monitor \
+  "$image_sha" "$session_id" 'Trial Run 01'
+python3 -m scripts.observation_session list
 systemctl --user list-timers --all 'dm-observation*.timer'
 journalctl --user -u dm-observation.service -u dm-observation-report.service
 ```
@@ -164,10 +167,11 @@ journalctl --user -u dm-observation.service -u dm-observation-report.service
 ```bash
 cd "$(systemctl --user show -p WorkingDirectory --value dm-observation.service)"
 python3 -m scripts.runtime_observation audit --date "$(TZ=Asia/Shanghai date +%Y%m%d)"
-python3 -m scripts.runtime_observation summary --from YYYYMMDD --to YYYYMMDD
+python3 -m scripts.runtime_observation --session active summary --from YYYYMMDD --to YYYYMMDD
+python3 -m scripts.runtime_observation --session m1-pilot summary --from YYYYMMDD --to YYYYMMDD
 ```
 
-手工报告默认保存在 `~/.local/state/derivatives-monitor/observation/manual/`。`--output` 可以指定 JSON 和 Markdown 的共同文件名前缀。指定历史复算截止使用 `--cutoff`，分窗或指定来源使用 `--window-start`、`--window-end` 和 Run 参数。严格 as-of 默认检查股票连续竞价的已发生自然分钟起点，`--as-of` 可提供带偏移的研究时点。
+手工报告默认保存在当前批次的 `manual/`，已封存批次默认导出至宿主状态目录的 `observation-exports/<session-id>/`。`--output` 可以指定 JSON 和 Markdown 的共同文件名前缀。指定历史复算截止使用 `--cutoff`，分窗或指定来源使用 `--window-start`、`--window-end` 和 Run 参数。严格 as-of 默认检查股票连续竞价的已发生自然分钟起点，`--as-of` 可提供带偏移的研究时点。
 
 新版自动初报与复核写入同一状态根的 `reports/YYYYMMDD/v2/`。`close.json` 和 `review.json` 指向 `revisions/`，`history/` 保存各次发布和不可读尝试。同级 Markdown 可直接阅读。完整修订可在 SQLite 正常换日后由跨日汇总读取。复核日期沿用自然日，交易日连续性由年历判定。缺失或不可读的自动任务会在相邻调度重试，已验证且无较新待核验复核的报告可以复用。单个日期或阶段出现工具异常时，日报服务继续运行同轮其他任务并以非零状态退出。异常及待重试任务分别保存在状态根的 `report-jobs/errors/` 和 `report-jobs/pending/`，后续调度可重试跨出相邻日期的单项异常。业务质量 FAIL 的报告成功发布时，该次任务执行成功。错过多日时，逐个补跑有保留证据的日期。若有新的迟到事实，使用带时区的显式截止重算并保存修订。
 
@@ -177,7 +181,7 @@ python3 -m scripts.runtime_observation reconcile --date YYYYMMDD --stage review
 python3 -m scripts.runtime_observation reconcile --date YYYYMMDD --stage review --cutoff 'YYYY-MM-DDTHH:MM:SS+08:00'
 ```
 
-旧版证据保留在原路径。旧样本可以参与新版只读复算，旧日报验收结论需要重新验证。持久化日报和当前复算状态的判定口径见[长期试运行证据](verification.md#长期试运行证据)。
+切换前停止两个 timer，等待正在运行的 unit 完成并核对 writer 退出时间。用 `python3 -m scripts.observation_session seal --session SESSION_ID --ended-at ISO_TIMESTAMP` 封存；首次登记 M1 Pilot 时使用 `--session m1-pilot --legacy-started-at ISO_TIMESTAMP`，起止时点取正式部署和退出记录。封存保留旧 `config.json` 和整棵证据目录。新批次的证据放在 `sessions/<session-id>/`，同日切换进入维护日；自动和手工发布均受批次边界约束。回滚时保留两边证据，以实际恢复的镜像及旧采集范围启用独立批次。持久化日报和当前复算状态的判定口径见[长期试运行证据](verification.md#长期试运行证据)。
 
 ```bash
 systemctl --user disable --now dm-observation.timer dm-observation-report.timer
@@ -190,15 +194,15 @@ systemctl --user enable --now dm-observation.timer dm-observation-report.timer
 
 ## 周末归档和回读
 
-归档 CLI 使用 Python 标准库。完整格式和状态见 [交易日归档契约](contracts/trading-day-archive.md)。源根目录使用部署的 `data/` 和 `stock-data/`，归档、下载和恢复分别使用独立目录。以现有 WSL 宿主只读命名空间为例，先设置 `FORMAL`、`OBS`、`SERVER`、`COLLECTION_REVISION` 和 `IMAGE_DIGEST`。在确认年历文件及股票规则对应固定采集版本后传入 `--calendar-bound`。使用显式 `--calendar-dir` 指定审核 CFFEX 年历目录时，周末范围查询也使用该目录。
+归档 CLI 使用 Python 标准库。完整格式和状态见 [交易日归档契约](contracts/trading-day-archive.md)。源根目录使用部署的 `data/` 和 `stock-data/`，归档、下载和恢复分别使用独立目录。以现有 WSL 宿主只读命名空间为例，先设置 `FORMAL`、`OBS`、`SERVER`、`COLLECTION_REVISION` 和 `IMAGE_DIGEST`。使用批次注册表时，传 `--observer-dir "$OBS" --observer-session auto`，归档按交易日选择部署，也可指定批次 ID。省略 `--collection-revision` 和 `--image` 可按历史配置读取；若传入则须与所选批次一致。在确认年历文件及股票规则对应固定采集版本后传入 `--calendar-bound`。使用显式 `--calendar-dir` 指定审核 CFFEX 年历目录时，周末范围查询也使用该目录。
 
 ```bash
 python3 -m scripts.archive list --store "$SERVER" --source-root "$FORMAL" --from 20261221 --to 20261231
 systemd-run --user --wait --pipe --collect -p PrivateUsers=yes \
   -p "ReadOnlyPaths=$FORMAL $OBS" -p UMask=0077 -p Nice=10 -p IOSchedulingClass=idle \
   --working-directory="$PWD" /usr/bin/python3 -m scripts.archive create \
-  --source-root "$FORMAL" --observer-dir "$OBS" --store "$SERVER" \
-  --collection-revision "$COLLECTION_REVISION" --image "$IMAGE_DIGEST" --calendar-bound \
+  --source-root "$FORMAL" --observer-dir "$OBS" --observer-session auto --store "$SERVER" \
+  --calendar-bound \
   --from 20261221 --to 20261231
 ```
 

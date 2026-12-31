@@ -19,6 +19,7 @@ from scripts import archive
 from scripts.archive_collect import save
 from scripts.archive_format import digest, encode, json_file
 from scripts.archive_sources import backup
+from scripts.observation_session import install, seal
 from stock_collector.store import SCHEMA
 
 DAY = '20261230'
@@ -142,6 +143,32 @@ class ArchiveTest(unittest.TestCase):
         self.assertFalse(any(path.is_symlink() or path.name == '.env' for path in root.rglob('*')))
         universe = json_file(root / 'universe' / GENERATION / 'manifest.json')
         self.assertNotIn('api_key', universe)
+
+    def test_registered_cross_deployment_archive_preserves_raw_and_blocks_cleanup(self):
+        first = "1" * 32
+        second = "2" * 32
+        symbols = [f"00000{n}.SZ" for n in range(1, 6)]
+        state = install(self.observer, first, "TEST DOUBLE old", self.source, "test-double", "sha256:" + "a" * 64,
+                        REVISION, REVISION, "TEST DOUBLE", "2026-12-29T12:00:00+08:00", symbols, 60_000)
+        seal(state, int(INITIAL.timestamp() * 1_000_000))
+        install(self.observer, second, "TEST DOUBLE new", self.source, "test-double", "sha256:" + "b" * 64,
+                REVISION, REVISION, "TEST DOUBLE new", "2026-12-30T16:06:00+08:00", symbols, 60_000)
+        args = self.settings('create', '--observer-session', 'auto')
+        result = archive.create(args, DAY, REVIEW)
+        self.assertEqual((result['sources']['market'], result['sources']['stock']), ('available', 'available'))
+        self.assertEqual(result['limitations']['observer']['reason'], 'multiple_observation_sessions_for_date')
+        manifest = json_file(self.server / DAY / result['revision'] / 'manifest.json')
+        self.assertIsNone(manifest['deployment']['collection_revision'])
+        self.assertIsNone(manifest['deployment']['image'])
+        code, downloaded = self.run_cli('pull', '--source', self.server, '--dest', self.local, '--date', DAY)
+        self.assertEqual((code, downloaded[0]['status']), (3, 'downloaded'))
+        code, recovered = self.run_cli('restore', '--store', self.local, '--output', self.restored, '--date', DAY)
+        self.assertEqual((code, recovered[0]['status']), (3, 'restored'))
+        self.assertEqual(archive.cleanup(self.settings('cleanup', '--observer-session', 'auto', '--dry-run',
+                                                        '--receipts', str(self.local)),
+                                         DAY, result['revision'], REVIEW)['candidate_paths'], [])
+        root = self.restored / DAY / result['revision']
+        self.assertEqual(Store(root / 'market').market_bars(DAY, CODES[0], 1)['rows'][0]['run_id'], RUN)
 
     def test_missing_stock_and_observer_outcomes(self):
         self.stock.unlink()

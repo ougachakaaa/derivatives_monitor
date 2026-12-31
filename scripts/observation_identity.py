@@ -16,6 +16,7 @@ def assess_identity(config, day, samples, ctp, stock, runtime, required_slots):
     deployments = set()
     source_runs = {name: set() for name in ROLES}
     processes = {name: set() for name in ROLES}
+    session = config.get("session") if "session_id" in config else None
     for row in scoped:
         slot = row["slot_us"]
         container = row.get("container", {})
@@ -28,6 +29,9 @@ def assess_identity(config, day, samples, ctp, stock, runtime, required_slots):
             conflicts["formal_container_not_unique_and_running"].append(slot)
         if health in ("unhealthy", "starting") or container.get("oom_killed"):
             conflicts["formal_container_unhealthy"].append(slot)
+        if (session and container.get("id") and container.get("started")
+                and (container["id"], container["started"]) != (session["container_id"], session["container_started"])):
+            conflicts["formal_container_outside_session"].append(slot)
         if container.get("image_sha") and container["image_sha"] != config["image_sha"]:
             conflicts["formal_image_mismatch"].append(slot)
         if revision and config.get("collection_revision") and revision != config["collection_revision"]:

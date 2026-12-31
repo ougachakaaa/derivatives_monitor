@@ -21,6 +21,7 @@ from data_provider.runtime_status import diagnostic, read_runtime_status
 from data_provider.storage import Store
 from scripts.collection_status import stock_status
 from scripts.observation_audit import MINUTE, READ_ERRORS, SECOND, at, calendar_day, stamp, us
+from scripts.observation_session import require_writable
 from stock_collector.store import read_only
 
 BOUNDARIES = {(0, 0), (9, 15), (9, 25), (9, 30), (11, 30), (12, 55),
@@ -322,6 +323,7 @@ def observe(config, now, *, force=False):
     root, state = config["deployment_root"], config["state"]
     day, slot = now.strftime("%Y%m%d"), us(now) // MINUTE * MINUTE
     with lock(state, ".observe-lock"):
+        require_writable(config, us(now))
         previous = last_sample(state, day)
         if previous and previous["slot_us"] == slot and not force:
             return None
@@ -333,6 +335,8 @@ def observe(config, now, *, force=False):
                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                    "monotonic_us": started // 1000,
                    "boottime_us": time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000}
+        if "session_id" in config:
+            current["session_id"] = config["session_id"]
         container, error = target_container(config["project"], config["service"])
         current["container"] = container
         errors = [error] if error else []
@@ -341,6 +345,10 @@ def observe(config, now, *, force=False):
         if container["state"] == "running":
             if container["image_sha"] != config["image_sha"]:
                 alerts.append("unexpected_image")
+            if "session_id" in config:
+                session = config["session"]
+                if (container["id"], container["started"]) != (session["container_id"], session["container_started"]):
+                    alerts.append("unexpected_session_container")
             try:
                 output = json.loads(docker("exec", container["id"], "/usr/bin/python3",
                                            "/opt/deployment/container_runtime.py", "status"))
@@ -451,11 +459,15 @@ def observe(config, now, *, force=False):
         current["signature"] = signature
         out = state / "observations" / day
         out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if "session_id" in config:
+            for event in events:
+                event["session_id"] = config["session_id"]
         append(out / "samples.jsonl", [current])
         append(out / "events.jsonl", events)
         return {"outcome": current["outcome"], "slot": stamp(slot), "errors": sorted(set(errors)),
                 "alerts": current["collector_alerts"], "elapsed_us": current["elapsed_us"],
-                "observer_revision": config["revision"]}
+                "observer_revision": config["revision"],
+                **({"session_id": config["session_id"]} if "session_id" in config else {})}
 
 
 def distribution(values):

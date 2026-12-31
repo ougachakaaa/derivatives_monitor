@@ -304,5 +304,6 @@ def verify_references(target, files, manifest):
         entry = json_file(publication)
         report = json_file(report_path)
         if (report['publication_revision'] != revision or entry['revision'] != revision or entry['stage'] != stage
-                or report['date'] != manifest['trading_day'] or report['cutoff_us'] != entry['cutoff_us']):
+                or report['date'] != manifest['trading_day'] or report['cutoff_us'] != entry['cutoff_us']
+                or report.get('observation_session_id') != manifest['deployment'].get('observation_session_id')):
             raise ValueError('observer publication does not bind to report')

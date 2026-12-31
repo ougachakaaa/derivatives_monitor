@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 
-if [[ $# != 3 ]]; then
-    printf 'Usage: %s DEPLOYMENT_ROOT COMPOSE_PROJECT EXPECTED_IMAGE_SHA\n' "$0" >&2
+if [[ $# != 5 ]]; then
+    printf 'Usage: %s DEPLOYMENT_ROOT COMPOSE_PROJECT EXPECTED_IMAGE_SHA SESSION_ID SESSION_LABEL\n' "$0" >&2
     exit 2
 fi
 
@@ -12,9 +12,11 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 formal_root=$(realpath -e -- "$1")
 project=$2
 image=$3
+session_id=$4
+session_label=$5
 revision=$(git rev-parse HEAD)
-if [[ ! $project =~ ^[a-z0-9][a-z0-9_-]*$ || ! $image =~ ^sha256:[a-f0-9]{64}$ ]]; then
-    printf 'Invalid Compose project or image SHA\n' >&2
+if [[ ! $project =~ ^[a-z0-9][a-z0-9_-]*$ || ! $image =~ ^sha256:[a-f0-9]{64}$ || ! $session_id =~ ^[a-f0-9]{32}$ ]]; then
+    printf 'Invalid Compose project, image SHA or session ID\n' >&2
     exit 2
 fi
 if [[ $formal_root =~ [[:space:]\"\\%] || $HOME =~ [[:space:]\"\\%] ]]; then
@@ -27,7 +29,8 @@ if [[ -n $(git status --porcelain --untracked-files=no -- scripts data_provider 
 fi
 
 share="$HOME/.local/share/derivatives-monitor/observation"
-state="$HOME/.local/state/derivatives-monitor/observation"
+registry="$HOME/.local/state/derivatives-monitor/observation"
+state="$registry/sessions/$session_id"
 units="$HOME/.config/systemd/user"
 release="$share/$revision"
 if [[ "$share/" == "$formal_root/"* || "$state/" == "$formal_root/"* ]]; then
@@ -55,27 +58,30 @@ for role_path in data stock-data; do
     fi
 done
 
-mkdir -p -- "$share" "$state" "$units"
+mkdir -p -- "$share" "$registry" "$units"
+exec 9>"$registry/.installer-lock"
+flock -n 9
 if [[ ! -d "$release" ]]; then
     staging=$(mktemp -d "$share/.install.XXXXXX")
     git archive "$revision" scripts data_provider stock_collector | tar -x -C "$staging"
     mv -- "$staging" "$release"
 fi
-python3 - "$formal_root" "$state" "$project" "$image" "$revision" "$collection_revision" <<'PY'
-import json
+container_started=$(docker inspect --format '{{.State.StartedAt}}' "${targets[0]}")
+python3 - "$formal_root" "$registry" "$project" "$image" "$revision" "$collection_revision" \
+    "$session_id" "$session_label" "${targets[0]}" "$container_started" <<'PYTHON'
 from pathlib import Path
 import sys
-from scripts.runtime_observation import write_atomic
+
+from scripts.observation_session import install
 from stock_collector.__main__ import config
 
-root, state, project, image, revision, collection_revision = sys.argv[1:]
+root, registry, project, image, revision, collection_revision, session_id, label, container, started = sys.argv[1:]
 enabled, symbols, interval_ms = config(Path(root) / "stock-config/config.json")
 if not enabled or len(symbols) != 5 or interval_ms != 60_000:
     raise SystemExit("expected the enabled five-symbol, 60-second formal stock scope")
-write_atomic(Path(state) / "config.json", json.dumps(dict(
-    deployment_root=root, state=state, project=project, service="monitor", image_sha=image,
-    revision=revision, collection_revision=collection_revision, symbols=symbols, interval_seconds=interval_ms // 1000)) + "\n")
-PY
+install(Path(registry), session_id, label, Path(root), project, image, revision, collection_revision,
+        container, started, symbols, interval_ms)
+PYTHON
 
 for task in observe report; do
     if [[ $task == observe ]]; then
@@ -138,4 +144,4 @@ systemd-analyze --user verify "$units/dm-observation.service" "$units/dm-observa
 systemctl --user daemon-reload
 systemctl --user enable --now dm-observation.timer dm-observation-report.timer
 systemctl --user start dm-observation.service
-printf 'Observer revision %s installed at %s\n' "$revision" "$release"
+printf 'Observer revision %s installed at %s for session %s\n' "$revision" "$release" "$session_id"
