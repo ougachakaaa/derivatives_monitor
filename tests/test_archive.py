@@ -262,6 +262,14 @@ class ArchiveTest(unittest.TestCase):
         path.symlink_to(self.stock)
         self.assertEqual(self.run_cli('pull', '--source', self.server, '--dest', self.local, '--date', DAY)[0], 1)
 
+    def test_cleanup_rejects_server_store_as_receipts(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = archive.main(['cleanup', '--dry-run', '--store', str(self.server), '--source-root',
+                                 str(self.source), '--receipts', str(self.server), '--date', DAY, '--json'])
+        self.assertEqual(code, 2)
+        self.assertIn('independent', json.loads(output.getvalue())['error'])
+
     def test_cleanup_receipt_current_revision_and_writer_guards(self):
         first = self.create(REVIEW)
         revision = first['revision']

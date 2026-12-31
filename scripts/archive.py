@@ -442,6 +442,9 @@ def main(argv=None):
                 raise ValueError('invalid collection revision')
             if args.image and not re.fullmatch('sha256:' + DIGEST, args.image):
                 raise ValueError('invalid image digest')
+        if args.action == 'cleanup':
+            independent(args.store, args.receipts)
+            independent(args.source_root, args.receipts)
         if args.action == 'restore':
             independent(args.store, args.output)
             for directory in (args.output.resolve(), *args.output.resolve().parents):
