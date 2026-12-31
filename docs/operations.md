@@ -167,7 +167,17 @@ python3 -m scripts.runtime_observation audit --date "$(TZ=Asia/Shanghai date +%Y
 python3 -m scripts.runtime_observation summary --from YYYYMMDD --to YYYYMMDD
 ```
 
-手工报告默认保存在 `~/.local/state/derivatives-monitor/observation/manual/`。`--output` 可以指定 JSON 和 Markdown 的共同文件名前缀。固定历史复算使用 `--cutoff`、`--window-start`、`--window-end` 和来源 Run 参数。严格 as-of 默认检查股票连续竞价的已发生自然分钟起点，`--as-of` 可提供带偏移的研究时点。自动日报和次日复核在同一状态根的 `reports/YYYYMMDD/`，`close.json` 和 `review.json` 指向内容寻址的 `revisions/`，同级 Markdown 可以直接读取。重复执行按内容重用报告，直到发现水位或证据变化。错过多个调度日时，可用日期范围命令复核保留的行情和观察证据。
+手工报告默认保存在 `~/.local/state/derivatives-monitor/observation/manual/`。`--output` 可以指定 JSON 和 Markdown 的共同文件名前缀。指定历史复算截止使用 `--cutoff`，分窗或指定来源使用 `--window-start`、`--window-end` 和 Run 参数。严格 as-of 默认检查股票连续竞价的已发生自然分钟起点，`--as-of` 可提供带偏移的研究时点。
+
+新版自动初报与复核写入同一状态根的 `reports/YYYYMMDD/v2/`。`close.json` 和 `review.json` 指向 `revisions/`，`history/` 保存各次发布和不可读尝试。同级 Markdown 可直接阅读。完整修订可在 SQLite 正常换日后由跨日汇总读取。复核日期沿用自然日，交易日连续性由年历判定。缺失或不可读的自动任务会在相邻调度重试，已完成的昨日复核直接复用。错过多日时，逐个补跑有保留证据的日期。若有新的迟到事实，使用带时区的显式截止重算并保存修订。
+
+```bash
+python3 -m scripts.runtime_observation reconcile --date YYYYMMDD --stage close
+python3 -m scripts.runtime_observation reconcile --date YYYYMMDD --stage review
+python3 -m scripts.runtime_observation reconcile --date YYYYMMDD --stage review --cutoff 'YYYY-MM-DDTHH:MM:SS+08:00'
+```
+
+旧版证据保留在原路径。旧样本可以参与新版只读复算，旧日报验收结论需要重新验证。持久化日报和当前复算状态的判定口径见[长期试运行证据](verification.md#长期试运行证据)。
 
 ```bash
 systemctl --user disable --now dm-observation.timer dm-observation-report.timer

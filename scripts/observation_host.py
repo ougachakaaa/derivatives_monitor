@@ -3,6 +3,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -379,11 +380,29 @@ def observe(config, now, *, force=False):
         try:
             universe = read_json(root / "data/.universe-status.json")
             current["universe_generation"] = universe.get("generation")
+            current["universe_status"] = {key: universe.get(key) for key in
+                                          ("updated_us", "requested_days", "source_current", "error")}
         except READ_ERRORS:
             current["universe_generation"] = None
-        if runtime and ctp["heartbeat_current"] and (
+        abnormal = sorted((row["instrument_id"], row["subscription"]) for row in runtime[1]
+                          if row["subscription"] != "subscribed") if runtime else []
+        current["subscription_signature"] = hashlib.sha256(json.dumps(
+            [ctp.get("run_id"), ctp.get("connections"), ctp.get("logged_in"), abnormal]
+        ).encode()).hexdigest() if runtime else None
+        changed = not previous or current["subscription_signature"] != previous.get("subscription_signature")
+        prior_probe = previous.get("subscription_probe") if previous and not changed else None
+        current["subscription_probe"] = prior_probe
+        pending = phase == "continuous" and ctp.get("logged_in") and any(
+            state in ("pending", "not_sent") for _, state in abnormal)
+        probe_due = pending and (prior_probe is None or (not prior_probe["confirmed"]
+                                 and current["observed_us"] - prior_probe["first_us"] >= MINUTE))
+        if runtime and ctp["heartbeat_current"] and (changed or probe_due or
                 boundary or not previous or current.get("universe_generation") != previous.get("universe_generation")
                 or ctp["run_id"] != (previous.get("ctp") or {}).get("run_id")):
+            if pending:
+                current["subscription_probe"] = {"first_us": prior_probe["first_us"] if prior_probe else
+                                                 current["observed_us"], "confirmed": bool(prior_probe) and (
+                                                     prior_probe["confirmed"] or probe_due)}
             _, reception, _ = reception_snapshot(root / "data", ctp, {r["instrument_id"] for r in runtime[1]})
             current["instruments"] = {row["instrument_id"]: [
                 row["subscription"], row["ticks_received"], row["late_callbacks"],

@@ -1,6 +1,7 @@
 """TEST DOUBLE regression for the host observer and daily quality reports."""
 from contextlib import closing
 from datetime import date, datetime, timedelta
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -13,8 +14,9 @@ from unittest.mock import patch
 from data_provider.market_calendar import ZONE
 from data_provider.tests.runtime_fixture import create_runtime_schema
 from scripts.observation_audit import BAR, SECOND, at, calendar_day, ctp_report, expected_buckets, runtime_report
-from scripts.observation_host import gap_event, observe, read_records, schedule, target_container
-from scripts.runtime_observation import auto, make_report, partial_projection, publish_day, summaries
+from scripts.observation_host import append, gap_event, observe, read_records, schedule, target_container
+from scripts.runtime_observation import (auto, make_report, partial_projection, publish_day, render_day,
+                                         stamp, summaries)
 from stock_collector.store import DayStore
 
 DAY = date(2026, 12, 31)
@@ -22,7 +24,15 @@ DAY_ID = "20261231"
 START = at(DAY, 9, 30)
 RUN = "a" * 32
 SECOND_RUN = "b" * 32
+SOURCE_RUN = "c" * 32
+CODES = ["IF2701", "IH2701", "IC2701", "IM2701", "IO2701-C-4000", "HO2701-C-3000", "MO2701-C-7000"]
 SYMBOLS = ["300100.SZ", "300302.SZ", "300676.SZ", "301150.SZ", "603618.SH"]
+
+
+def market_values(run, code, bucket, *, commit=None):
+    received = bucket + BAR - 1
+    return (run, code, bucket, bucket + BAR, received - 1, received - 1,
+            received, received, received, commit if commit is not None else bucket + BAR + SECOND)
 
 
 class ObservationTest(unittest.TestCase):
@@ -35,7 +45,7 @@ class ObservationTest(unittest.TestCase):
         self.data.mkdir(parents=True)
         self.stock = self.root / "stock-data"
         self.stock.mkdir()
-        self.config = {"deployment_root": self.root, "state": base / "observer", "revision": "TEST DOUBLE",
+        self.config = {"deployment_root": self.root, "state": base / "observer", "revision": "d" * 40, "collection_revision": "5" * 40,
                        "project": "test-double", "service": "monitor", "image_sha": "TEST DOUBLE",
                        "interval_seconds": 60, "symbols": SYMBOLS}
 
@@ -210,17 +220,334 @@ class ObservationTest(unittest.TestCase):
         self.stock_part()
         self.runtime()
         closing = make_report(self.config, DAY, at(DAY, 16))
-        revision = publish_day(self.config["state"], closing, "close")
-        self.assertEqual(revision, publish_day(self.config["state"], closing, "close"))
+        revision = publish_day(self.config, closing, "close", at(DAY, 16))
+        self.assertEqual(revision, publish_day(self.config, closing, "close", at(DAY, 16)))
         auto(self.config, datetime(2027, 1, 1, 8, 41, tzinfo=ZONE))
         auto(self.config, datetime(2027, 1, 1, 8, 42, tzinfo=ZONE))
-        folder = self.config["state"] / "reports" / DAY_ID
+        folder = self.config["state"] / "reports" / DAY_ID / "v2"
         self.assertEqual(len(list((folder / "revisions").glob("*.json"))), 2)
         review = json.loads((folder / "review.json").read_text())
-        self.assertEqual(review["changes"]["before"], revision)
+        self.assertEqual(review["previous_revision"], revision)
         cross = summaries(self.config, DAY, date(2027, 1, 1), at(date(2027, 1, 1), 9))
         self.assertEqual(cross["longest_consecutive_complete_days"], 0)
         self.assertEqual(cross["days"][1]["calendar"]["ctp"], "CLOSED")
+
+
+    def full_market(self, day, *, run=RUN):
+        path = self.data / f"{day:%Y%m%d}.sqlite"
+        db = sqlite3.connect(path)
+        db.executescript(f"""
+            PRAGMA journal_mode=WAL;
+            PRAGMA user_version=2;
+            PRAGMA application_id=1145914161;
+            CREATE TABLE dataset(singleton INTEGER PRIMARY KEY, trading_day TEXT, schema_version INTEGER);
+            INSERT INTO dataset VALUES(1,'{day:%Y%m%d}',2);
+            CREATE TABLE runs(run_id TEXT PRIMARY KEY,started_us INTEGER,instruments TEXT,source TEXT);
+            CREATE TABLE market_bars(id INTEGER PRIMARY KEY,run_id TEXT,
+                InstrumentID TEXT,bucket_start_us INTEGER,bucket_end_us INTEGER,
+                first_event_us INTEGER,last_event_us INTEGER,first_received_us INTEGER,last_received_us INTEGER,
+                close_received_us INTEGER,committed_us INTEGER,callback_count INTEGER,valid_last_price_count INTEGER,
+                bar_close REAL,is_partial INTEGER,partial_reasons TEXT,UNIQUE(InstrumentID,bucket_start_us));
+            """)
+        with db:
+            db.execute("INSERT INTO runs VALUES(?,?,?,'TEST DOUBLE')", (run, self.process_started, ",".join(CODES)))
+            for code in CODES:
+                product = code[:2]
+                periods = [(a, b) for a, b, phase in calendar_day(day)["products"][product] if phase == "CONTINUOUS"]
+                db.executemany("INSERT INTO market_bars VALUES(NULL,?,?,?,?,?,?,?,?,?,?,1,1,10,0,'[]')",
+                               (market_values(run, code, bucket) for a, b in periods for bucket in range(a, b, BAR)))
+        return db
+
+    def full_runtime(self, day, *, run=RUN):
+        path = self.data / "collector-runtime.sqlite"
+        create = not path.exists()
+        with closing(sqlite3.connect(path)) as db, db:
+            if create:
+                create_runtime_schema(db)
+            db.execute("INSERT OR IGNORE INTO runs VALUES(?,?,NULL,NULL,'[]','TEST DOUBLE')",
+                       (run, self.process_started))
+            db.executemany("INSERT INTO runtime_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           ((run, b, b + BAR, b + BAR, "running", 1, 1, len(CODES), len(CODES), 0,
+                             1, 1, 0, None, None) for b in range(at(day, 9), at(day, 16), BAR)))
+
+    def full_stock(self, day, *, run=SOURCE_RUN):
+        store = DayStore(self.stock / f"{day:%Y%m%d}.sqlite")
+        try:
+            for first, last in ((at(day, 9, 30), at(day, 11, 30)), (at(day, 13), at(day, 14, 57))):
+                for request in range(first // 1000, last // 1000, 60_000):
+                    self.stock_batch(store, request, SYMBOLS, run=run)
+        finally:
+            store.close()
+
+    def stock_batch(self, store, request, returned, *, run=SOURCE_RUN, source=None, commit_delay=500):
+        batch = store.reserve(run, SYMBOLS, request, 60_000)
+        self.assertIsNotNone(batch)
+        rows = [{"symbol": symbol, "region": "CN", "timestamp": source if source is not None else request,
+                 "last_price": 10.0} for symbol in returned]
+        store.finish(batch, request + 100, lambda: request + commit_delay, SYMBOLS, rows, 60_000)
+
+    def full_host(self, day, *, bad_container=False, subscription=None, missing_slot=None, updated=False,
+                  ctp_run=RUN, stock_run=SOURCE_RUN, pre_open_recovery=False):
+        day_id = f"{day:%Y%m%d}"
+        generation = "TEST-DOUBLE"
+        path = self.data / "universe/generations" / (generation + day_id) / "manifest.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"scope": "cffex-index", "requested_day": day_id,
+                                   "updated_us": at(day, 8),
+                                   "products": {code[:2]: {"discovered_ids": [code], "verified": True,
+                                                          "requested_day": day_id, "data_date": day_id,
+                                                          "stale": False,
+                                                          "completeness": "unknown" if "-" in code else "complete"}
+                                                for code in CODES}}))
+        records = []
+        calendar = calendar_day(day)
+        for slot in range(at(day, 9, 15), at(day, 15, 40) + 60 * SECOND, 60 * SECOND):
+            phase, _, boundary, due = schedule(datetime.fromisoformat(stamp(slot)), calendar)
+            if not due or slot == missing_slot:
+                continue
+            revision = "a" * 40 if updated and slot < at(day, 13) else self.config["revision"]
+            live = not pre_open_recovery or slot >= at(day, 9, 30)
+            container = {"id": "TEST DOUBLE", "image_sha": self.config["image_sha"],
+                         "revision": self.config["collection_revision"], "started": stamp(self.process_started),
+                         "restart_count": 0, "state": "running", "health": "healthy", "running_count": 1}
+            if bad_container and slot == at(day, 13):
+                container = {"state": "multiple_running", "running_count": 2}
+            records.append({"schema": 1, "observer_revision": revision, "observed_us": slot, "slot_us": slot,
+                            "phase": phase, "outcome": "success", "container": container,
+                            "processes": {"collector": {"pid": 9, "started_us": self.process_started, "state": "running"},
+                                          "stock": {"pid": 11, "started_us": self.process_started, "state": "running"}},
+                            "ctp": {"run_id": ctp_run, "heartbeat_current": True, "heartbeat_us": slot,
+                                    "connected": live, "logged_in": live, "trading_day": day_id},
+                            "stock": {"run_id": stock_run, "heartbeat_current": True, "heartbeat_ms": slot // 1000},
+                            "watermarks": {}})
+            if boundary or subscription and slot in (at(day, 10), at(day, 10, 1)):
+                instruments = {code: ["subscribed", 0, 0, None] for code in CODES}
+                if subscription and slot >= at(day, 10):
+                    value = subscription(slot)
+                    if value:
+                        instruments["MO2701-C-7000"][0] = value
+                records[-1]["instruments"] = instruments
+        base = self.config["state"] / "observations" / day_id
+        base.mkdir(parents=True, exist_ok=True)
+        samples = base / "samples.jsonl"
+        if samples.exists():
+            samples.unlink()
+        append(samples, records)
+
+    def full_day(self, day, *, market_run=RUN, runtime_run=RUN, stock_run=SOURCE_RUN, **host):
+        self.full_runtime(day, run=runtime_run)
+        self.full_stock(day, run=stock_run)
+        self.full_host(day, **host)
+        return self.full_market(day, run=market_run)
+
+    def formal_lock(self):
+        self.process_started = at(date(2026, 12, 29), 8)
+        lock = (self.data / ".collector.lock").open("a+b")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+
+    def test_real_wal_rollover_retains_three_reviewed_trading_days(self):
+        self.formal_lock()
+        days = [date(2026, 12, 30), DAY, date(2027, 1, 4)]
+        for day in days:
+            end = at(day, 16)
+            review_day = day + timedelta(days=1)
+            with closing(self.full_day(day, updated=True, pre_open_recovery=True)):
+                result = make_report(self.config, day, end)
+                self.assertEqual((result["quality"], result["manual_review"]), ("PASS", []))
+                self.assertTrue(result["complete_observation_day"])
+                publish_day(self.config, result, "close", end)
+                auto(self.config, datetime.combine(review_day, datetime.min.time(), ZONE).replace(hour=8, minute=40))
+            path = self.data / f"{day:%Y%m%d}.sqlite"
+            self.assertTrue(path.is_file())
+            self.assertFalse(Path(str(path) + "-wal").exists())
+            self.assertFalse(Path(str(path) + "-shm").exists())
+
+        # A later SQLite day is actively written while the same writer still owns the directory.
+        next_day = date(2027, 1, 5)
+        with closing(self.full_market(next_day)):
+            self.assertTrue((self.data / "20270105.sqlite-wal").stat().st_size > 0)
+            self.assertTrue((self.data / "20270105.sqlite-shm").is_file())
+            cutoff = at(next_day, 16)
+            self.assertEqual(make_report(self.config, days[-1], cutoff)["ctp"]["status"], "unavailable")
+            output = self.config["state"] / "reports/20270104/v2"
+            previous = (output / "review.json").read_bytes()
+            auto(self.config, datetime(2027, 1, 5, 16, tzinfo=ZONE))
+            self.assertEqual((output / "review.json").read_bytes(), previous)
+            report = summaries(self.config, days[0], days[-1], cutoff)
+            self.assertEqual(report["longest_consecutive_complete_days"], 3)
+            self.assertEqual(report["longest_consecutive_reliability_days"], 3)
+            self.assertEqual(report["open_day_quality"], {"PASS": 3})
+            self.assertEqual(report["days"][-1]["publication"]["stage"], "review")
+
+    def test_revision_failed_read_corruption_legacy_and_real_late_data(self):
+        self.formal_lock()
+        day = DAY
+        review_day = day + timedelta(days=1)
+        close_at, review_at = at(day, 16), at(review_day, 8, 40)
+        output = self.config["state"] / "reports/20261231"
+        output.mkdir(parents=True)
+        legacy = output / "review.json"
+        legacy.write_text('{"revision":"legacy","complete_observation_day":true}')
+        with closing(self.full_day(day)) as db:
+            report = make_report(self.config, day, close_at)
+            initial = publish_day(self.config, report, "close", close_at)
+            # A successful later query reads a real late insertion.
+            with db:
+                bucket = at(day, 15, 37)
+                db.execute("INSERT INTO market_bars VALUES(NULL,?,?,?,?,?,?,?,?,?,?,1,1,10,0,'[]')",
+                           market_values(RUN, CODES[0], bucket, commit=close_at + SECOND))
+            revised = publish_day(self.config, make_report(self.config, day, review_at), "review", review_at)
+            self.assertNotEqual(initial, revised)
+        self.assertTrue(json.loads(legacy.read_text())["complete_observation_day"])
+        failed_cutoff = review_at + SECOND
+        failure = make_report(self.config, day, failed_cutoff)
+        self.assertEqual(failure["ctp"]["status"], "unavailable")
+        publish_day(self.config, failure, "review", failed_cutoff)
+        result = summaries(self.config, day, day, failed_cutoff)["days"][0]
+        evidence = result["historical_evidence"]
+        self.assertEqual(evidence["selected"]["revision"], revised)
+        self.assertEqual(evidence["current_read"]["last_attempt"]["sources"]["ctp"]["status"], "unavailable")
+        self.assertTrue(evidence["legacy_reports_require_revalidation"])
+        self.assertGreater(result["ctp"]["watermark"]["id"], report["ctp"]["watermark"]["id"])
+        self.assertTrue(result["complete_observation_day"])
+        self.assertEqual(summaries(self.config, day, day, close_at)["days"][0]["historical_evidence"]
+                         ["selected"]["revision"], initial)
+        v2 = output / "v2"
+        (v2 / "review.json").write_text('{"revision":"../../arbitrary"}')
+        result = summaries(self.config, day, day, failed_cutoff)["days"][0]
+        self.assertEqual(result["historical_evidence"]["selected"]["revision"], revised)
+        self.assertTrue(result["historical_evidence"]["validation_errors"])
+        for digest in (revised, initial):
+            revision = v2 / "revisions" / (digest + ".json")
+            revision.write_bytes(revision.read_bytes() + b" ")
+        result = summaries(self.config, day, day, failed_cutoff)["days"][0]
+        self.assertFalse(result["complete_observation_day"])
+        self.assertIsNone(result["historical_evidence"]["selected"])
+        self.assertTrue(any("fingerprint mismatch" in error["reason"]
+                            for error in result["historical_evidence"]["validation_errors"]))
+
+    def test_reopened_market_revision_can_replace_pass_with_fail(self):
+        self.formal_lock()
+        close_at = at(DAY, 16)
+        with closing(self.full_day(DAY)):
+            initial = publish_day(self.config, make_report(self.config, DAY, close_at), "close", close_at)
+        with closing(sqlite3.connect(self.data / "20261231.sqlite")) as db:
+            with db:
+                db.execute("UPDATE market_bars SET first_received_us=last_received_us+1 WHERE id=1")
+            revise_at = close_at + SECOND
+            updated = make_report(self.config, DAY, revise_at)
+            self.assertEqual(updated["quality"], "FAIL")
+            self.assertIn("IF_invalid_bar_time", updated["manual_review"])
+            final = publish_day(self.config, updated, "close", revise_at)
+        result = summaries(self.config, DAY, DAY, revise_at)["days"][0]
+        self.assertEqual(result["quality"], "FAIL")
+        self.assertEqual(result["historical_evidence"]["selected"]["revision"], final)
+        self.assertEqual(result["historical_evidence"]["selected"]["previous_revision"], initial)
+        self.assertFalse(result["reliability_accepted"])
+
+    def test_stale_listing_target_omission_and_persistent_pending(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY, subscription=lambda _: "pending")):
+            path = self.data / "universe/generations/TEST-DOUBLE20261231/manifest.json"
+            manifest = json.loads(path.read_text())
+            manifest["products"]["IF"]["discovered_ids"].append("IF2702")
+            manifest["products"]["IO"].update(stale=True, source_error="TEST DOUBLE", data_date="20261230")
+            del manifest["products"]["HO"]
+            path.write_text(json.dumps(manifest))
+            result = make_report(self.config, DAY, at(DAY, 16))
+            self.assertEqual(result["quality"], "FAIL")
+            self.assertTrue({"IF_published_target_omission", "IO_listing_stale", "IO_listing_source_failure",
+                             "HO_listing_missing", "MO_subscription_pending"} <= set(result["manual_review"]))
+            issue = next(item for item in result["ctp"]["subscription_issues"] if item["product"] == "MO")
+            self.assertEqual((issue["severity"], issue["recovered_us"], issue["pending_confirmed"]),
+                             ("FAIL", None, True))
+
+    def test_missing_daily_tasks_retry_and_never_backfill_missing_observation(self):
+        self.formal_lock()
+        review_day = DAY + timedelta(days=1)
+        self.full_day(DAY, missing_slot=at(DAY, 13)).close()
+        path = self.config["state"] / "reports/20261231/v2"
+        auto(self.config, datetime(2027, 1, 1, 8, 40, tzinfo=ZONE))
+        self.assertFalse((path / "review.json").exists())
+        with closing(sqlite3.connect(self.data / "20261231.sqlite")) as db:
+            with db:
+                db.execute("UPDATE market_bars SET bar_close=11 WHERE id=1")
+            auto(self.config, datetime(2027, 1, 1, 16, tzinfo=ZONE))
+        self.assertTrue((path / "close.json").is_file())
+        self.assertTrue((path / "review.json").is_file())
+        result = summaries(self.config, DAY, DAY, at(review_day, 16))["days"][0]
+        self.assertFalse(result["complete_observation_day"])
+        self.assertIn(at(DAY, 13), result["missing_elapsed_observation_slots_us"])
+
+    def test_identity_conflicts_are_failed_even_with_complete_sampling(self):
+        for label, opts in (("market_run_conflict", {"market_run": SECOND_RUN}),
+                            ("runtime_run_conflict", {"runtime_run": SECOND_RUN}),
+                            ("stock_storage_run_conflict", {"stock_run": SECOND_RUN}),
+                            ("formal_container_not_unique_and_running", {"bad_container": True})):
+            with self.subTest(label=label):
+                self.setUp()
+                self.formal_lock()
+                with closing(self.full_day(DAY, **opts)):
+                    report = make_report(self.config, DAY, at(DAY, 16))
+                self.assertEqual(report["observation_slots"]["ratio"], 1)
+                self.assertFalse(report["complete_observation_day"])
+                self.assertEqual(report["quality"], "FAIL")
+                self.assertIn(label, report["identity"]["conflicts"])
+
+    def test_subscription_issues_affect_daily_and_summary_quality(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY, subscription=lambda slot: "failed")):
+            report = make_report(self.config, DAY, at(DAY, 16))
+            self.assertEqual(report["ctp"]["products"]["MO"]["buckets"]["ratio"], 1)
+            self.assertIn("MO_subscription_failed", report["manual_review"])
+            self.assertEqual(report["quality"], "FAIL")
+            self.assertTrue(report["complete_observation_day"])
+            self.assertIn("MO subscription_failed FAIL", render_day(report))
+            self.assertEqual(report["ctp"]["products"]["MO"]["listing"]["independent_full_listing"], "UNKNOWN")
+            self.full_host(DAY, subscription=lambda slot: "pending" if slot < at(DAY, 10, 2) else None)
+            recovered = make_report(self.config, DAY, at(DAY, 16))
+            self.assertEqual(recovered["quality"], "WARN")
+            self.assertIn("MO_subscription_pending", recovered["manual_review"])
+            self.assertTrue(recovered["ctp"]["subscription_issues"][0]["recovered_us"])
+            with closing(sqlite3.connect(self.data / "collector-runtime.sqlite")) as runtime, runtime:
+                runtime.execute("UPDATE runtime_snapshots SET subscribed_count=6,subscription_failed=1 "
+                                "WHERE interval_start_us=?", (at(DAY, 10),))
+            recovered = make_report(self.config, DAY, at(DAY, 16))
+            self.assertIn("runtime_confirmed_subscription_failures", recovered["manual_review"])
+            self.assertEqual(recovered["runtime"]["active_subscription_failures"][RUN]["peak_contracts"], 1)
+            publish_day(self.config, recovered, "close", at(DAY, 16))
+        cross = summaries(self.config, DAY, DAY, at(DAY, 16))
+        self.assertEqual(cross["open_day_quality"], {"WARN": 1})
+        self.assertEqual(cross["complete_days"], 1)
+        self.assertEqual(cross["reliability_accepted_days"], 0)
+
+    def test_strict_as_of_context_and_window_local_statistics(self):
+        store = DayStore(self.stock / "20261231.sqlite")
+        try:
+            for h, m, symbols in ((9, 57, SYMBOLS), (9, 59, SYMBOLS), (10, 0, SYMBOLS[:1]),
+                                  (11, 29, SYMBOLS), (13, 0, SYMBOLS[:2])):
+                self.stock_batch(store, at(DAY, h, m) // 1000, symbols)
+        finally:
+            store.close()
+        points = (at(DAY, 10), at(DAY, 10) + SECOND, at(DAY, 10, 2) + SECOND,
+                  at(DAY, 11, 45), at(DAY, 13), at(DAY, 13) + SECOND)
+        cutoff = at(DAY, 13, 2)
+        whole = make_report(self.config, DAY, cutoff, as_of=points)["stock"]
+        window = make_report(self.config, DAY, cutoff, start=at(DAY, 10), as_of=points)["stock"]
+        later = make_report(self.config, DAY, cutoff, start=at(DAY, 10) + SECOND, as_of=points[1:])["stock"]
+        self.assertEqual(whole["strict_as_of_points"], window["strict_as_of_points"])
+        self.assertEqual(window["strict_as_of_points"][1:], later["strict_as_of_points"])
+        research = window["strict_as_of_points"]
+        self.assertEqual([len(row["missing"]) for row in research], [0, 0, 5, 5, 3])
+        self.assertTrue(all(item["source_us"] == at(DAY, 9, 59) for item in research[0]["selected"].values()))
+        self.assertEqual(research[1]["selected"][SYMBOLS[0]]["source_us"], at(DAY, 10))
+        self.assertEqual(window["strict_as_of_outside_continuous"], [stamp(at(DAY, 11, 45))])
+        self.assertEqual(window["reservation"]["numerator"], 3)
+        self.assertEqual(window["http_success"]["numerator"], 3)
+        self.assertEqual(window["valid_new_observations"], 8)
+        self.assertEqual(window["five_valid_batches"]["numerator"], 1)
 
 
 if __name__ == "__main__":

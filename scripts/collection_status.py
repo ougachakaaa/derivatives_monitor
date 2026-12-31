@@ -379,16 +379,20 @@ def stock_evidence(directory, day, since, *, until=None, lower_batch=0, upper_ba
                             "received_ms": receive, "committed_ms": commit, "quality": quality}
                 segment["valid_batches"] += valid_batch
                 if timeline:
-                    batches.append({"id": batch_id, "reserved": reserved, "outcome": outcome,
+                    batches.append({"id": batch_id, "run_id": batch["run_id"],
+                                    "symbols": symbols, "reserved": reserved, "outcome": outcome,
                                     "http_status": batch["http_status"] if outcome not in
                                     ("reserved", "interrupted") else None,
                                     "requested_ms": batch["requested_ms"], "received_ms": batch["received_ms"],
                                     "committed_ms": batch["committed_ms"], "returned_symbols": returned,
                                     "response_row_count": batch["response_row_count"]
                                     if outcome == "ok" and "response_row_count" in batch.keys() else None,
-                                    "valid_quotes": valid_quotes})
-    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError):
-        return dict(result, status="unavailable")
+                                    "valid_quotes": valid_quotes,
+                                    "max_quote_id": max((row["quote_id"] for row in items
+                                                         if row["quote_id"] is not None and outcome not in
+                                                         ("reserved", "interrupted")), default=None)})
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as error:
+        return dict(result, status="unavailable", read_error=str(error))
     for segment in segments.values():
         for report in segment["symbols"].values():
             for field, key in (("raw_delays", "receive_delay"), ("valid_delays", "valid_receive_delay")):

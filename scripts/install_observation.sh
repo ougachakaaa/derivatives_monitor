@@ -41,6 +41,12 @@ if [[ ${#targets[@]} != 1 || $(docker inspect --format '{{.Image}}' "${targets[0
     exit 2
 fi
 
+collection_revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+if [[ ! $collection_revision =~ ^[a-f0-9]{40}$ || $(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${targets[0]}") != "$collection_revision" ]]; then
+    printf 'Expected matching pinned image and container OCI revisions\n' >&2
+    exit 2
+fi
+
 for role_path in data stock-data; do
     if ! docker inspect --format '{{range .Mounts}}{{println .Source}}{{end}}' "${targets[0]}" |
         grep -Fx -- "$formal_root/$role_path" >/dev/null; then
@@ -55,20 +61,20 @@ if [[ ! -d "$release" ]]; then
     git archive "$revision" scripts data_provider stock_collector | tar -x -C "$staging"
     mv -- "$staging" "$release"
 fi
-python3 - "$formal_root" "$state" "$project" "$image" "$revision" <<'PY'
+python3 - "$formal_root" "$state" "$project" "$image" "$revision" "$collection_revision" <<'PY'
 import json
 from pathlib import Path
 import sys
 from scripts.runtime_observation import write_atomic
 from stock_collector.__main__ import config
 
-root, state, project, image, revision = sys.argv[1:]
+root, state, project, image, revision, collection_revision = sys.argv[1:]
 enabled, symbols, interval_ms = config(Path(root) / "stock-config/config.json")
 if not enabled or len(symbols) != 5 or interval_ms != 60_000:
     raise SystemExit("expected the enabled five-symbol, 60-second formal stock scope")
 write_atomic(Path(state) / "config.json", json.dumps(dict(
     deployment_root=root, state=state, project=project, service="monitor", image_sha=image,
-    revision=revision, symbols=symbols, interval_seconds=interval_ms // 1000)) + "\n")
+    revision=revision, collection_revision=collection_revision, symbols=symbols, interval_seconds=interval_ms // 1000)) + "\n")
 PY
 
 for task in observe report; do

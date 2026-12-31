@@ -15,7 +15,9 @@ from scripts.observation_audit import (
     BAR, GRACE, MINUTE, SECOND, at, calendar_day, clip, continuous, ctp_report, fraction,
     interval_intersection, merged, runtime_report, stamp, stock_periods, stock_report, us)
 from scripts.observation_host import lock, observe, read_records, resource_report, schedule
+from scripts.observation_identity import assess_identity
 
+REPORT_SCHEMA = 2
 DEFAULT_CONFIG = Path.home() / ".local/state/derivatives-monitor/observation/config.json"
 
 
@@ -40,15 +42,48 @@ def evidence_for(config, day, cutoff):
                                 for row in (*samples, *events))
 
 
-def quality_results(calendar, ctp, stock, dual, runtime, events, elapsed):
+def evidence_digest(samples, events):
+    return hashlib.sha256(encode({"samples": samples, "events": events}).encode()).hexdigest()
+
+
+def quality_results(calendar, ctp, stock, dual, runtime, events, elapsed, identity, listing_errors):
     if calendar["ctp"] == "UNKNOWN" or calendar["stock"] == "calendar_unknown":
         return "UNKNOWN", ["trading_calendar_unavailable"]
     if calendar["ctp"] == "CLOSED" and calendar["stock"] != "continuous":
         return "PASS", ["scheduled_non_trading_day"]
+    fail = list(identity["conflicts"])
+    warn = list(listing_errors)
+    unknown = list(identity["missing"]) + identity["unverified"]
+    for item in ctp["subscription_issues"]:
+        (fail if item["severity"] == "FAIL" else warn).append(item["product"] + "_" + item["kind"])
+    if runtime.get("active_session_unavailable_us"):
+        fail.append("ctp_session_unavailable_in_trading")
+    for item in runtime.get("active_subscription_failures", {}).values():
+        (fail if item["recovered_us"] is None else warn).append("runtime_confirmed_subscription_failures")
     if not elapsed or not runtime.get("snapshots") or any(
             report["status"] != "read" for report in (ctp, stock, runtime)):
-        return "UNKNOWN", ["insufficient_source_or_elapsed_session_evidence"]
-    fail, warn = [], []
+        unknown.append("insufficient_source_or_elapsed_session_evidence")
+    for product, item in ctp["products"].items():
+        listing = item["listing"]
+        if listing["published"] is None:
+            warn.append(product + "_listing_missing")
+        elif listing["stale"] or listing["source_day"] != listing["requested_day"]:
+            warn.append(product + "_listing_stale")
+        if listing["source_error"]:
+            warn.append(product + "_listing_source_failure")
+        if listing["published"] is not None and (not listing["verified"] or listing["completeness"] == "partial"):
+            warn.append(product + "_listing_unconfirmed")
+        if item["published_missing_from_targets"]:
+            (fail if listing["verified"] and not listing["stale"] else warn).append(
+                product + "_published_target_omission")
+        if item["targets_absent_from_publication"] or item["runtime_targets_outside_market_run"]:
+            warn.append(product + "_listing_target_mismatch")
+        if item["subscribed_contracts"] is None:
+            warn.append(product + "_historical_subscription_evidence_unavailable")
+    if stock.get("strict_as_of_context_status") == "unavailable":
+        unknown.append("strict_as_of_context_unavailable")
+    if "insufficient_source_or_elapsed_session_evidence" in unknown:
+        return ("FAIL" if fail else "UNKNOWN"), sorted(set(fail + unknown + warn))
     for product, item in ctp["products"].items():
         buckets = item["buckets"]
         if buckets["ratio"] is None:
@@ -63,10 +98,6 @@ def quality_results(calendar, ctp, stock, dual, runtime, events, elapsed):
             fail.append(product + "_invalid_bar_time")
         if item["counts"]["partial_bars"] or item["counts"]["invalid_last_price_callbacks"]:
             warn.append(product + "_partial_or_invalid_price")
-        if item["published_missing_from_targets"] or item["targets_absent_from_publication"]:
-            warn.append(product + "_listing_target_mismatch")
-        if item["subscribed_contracts"] is None:
-            warn.append(product + "_historical_subscription_evidence_unavailable")
     if ctp["maximum_commit_gap_us"] is not None and ctp["maximum_commit_gap_us"] > 3 * BAR:
         fail.append("ctp_commit_gap")
     for window in stock.get("both_source_continuity_inputs", ()):
@@ -76,8 +107,8 @@ def quality_results(calendar, ctp, stock, dual, runtime, events, elapsed):
         fail.append("stock_csv_mismatch")
     elif stock["csv"]["status"] != "matched":
         warn.append("stock_csv_unavailable")
-    if not stock["stable_symbol_scope"] or len(stock["runs"]) != 1 or len(ctp["runs"]) != 1:
-        warn.append("unstable_or_unobserved_run_or_symbol_scope")
+    if not stock["stable_symbol_scope"]:
+        warn.append("unstable_or_unobserved_symbol_scope")
     five = stock["five_valid_batches"]
     if five["denominator"] and five["numerator"] == 0:
         fail.append("stock_five_symbol_cross_section_empty")
@@ -93,7 +124,7 @@ def quality_results(calendar, ctp, stock, dual, runtime, events, elapsed):
         warn.append("observer_sampling_gap")
     if runtime["events"]:
         warn.append("runtime_state_changes_or_history_gaps")
-    return ("FAIL" if fail else "WARN" if warn else "PASS"), sorted(set(fail + warn))
+    return ("FAIL" if fail else "UNKNOWN" if unknown else "WARN" if warn else "PASS"), sorted(set(fail + unknown + warn))
 
 
 def union_overlap(windows, ctp_availability, stock_availability, cross_availability, ctp, stock):
@@ -150,6 +181,11 @@ def live_recompute(root, day, path):
     }
 
 
+def required_observation_slots(day, calendar):
+    return {slot for slot in range(at(day, 9, 15), at(day, 15, 40) + MINUTE, MINUTE)
+            if schedule(datetime.fromisoformat(stamp(slot)), calendar)[3]}
+
+
 def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stock_run=None,
                 as_of=(), live_samples=None):
     calendar = calendar_day(day)
@@ -178,8 +214,7 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
     fully_elapsed = (calendar["ctp"] == "OPEN" and calendar["stock"] == "continuous"
                      and left <= at(day, 9, 30) and right >= at(day, 15)
                      and cutoff >= at(day, 15) + GRACE)
-    required_slots = {slot for slot in range(at(day, 9, 15), at(day, 15, 40) + MINUTE, MINUTE)
-                      if schedule(datetime.fromisoformat(stamp(slot)), calendar)[3]}
+    required_slots = required_observation_slots(day, calendar)
     sample_slots = {row["slot_us"] for row in samples_in_window if row["outcome"] == "success"}
     missing = sorted(required_slots - sample_slots)
     elapsed_required = {slot for slot in required_slots if left <= slot < right}
@@ -190,18 +225,38 @@ def make_report(config, day, cutoff, *, start=None, end=None, ctp_run=None, stoc
     sources = {name: sorted({source["run_id"] for row in samples_in_window
                              if (source := row.get(name)) and source.get("run_id")})
                for name in ("ctp", "stock")}
-    outcome, issues = quality_results(calendar, ctp, stock, dual, runtime, events, bool(shared))
+    identity_slots = elapsed_required
+    identity = assess_identity(config, day, samples_in_window, ctp, stock, runtime, identity_slots)
+    listing_errors = {}
+    for row in samples_in_window:
+        status = row.get("universe_status") or {}
+        if status.get("error"):
+            key = status.get("updated_us"), status["error"]
+            error = listing_errors.setdefault(key, {"first_us": row["observed_us"], "error": status["error"],
+                                                    "requested_days": status.get("requested_days"), "samples": 0})
+            error["last_us"] = row["observed_us"]
+            error["samples"] += 1
+    outcome, issues = quality_results(
+        calendar, ctp, stock, dual, runtime, events, bool(shared), identity,
+        ["listing_source_refresh_failed"] if listing_errors else [])
+
     if bool(shared) and elapsed_required - sample_slots:
         issues.append("observer_evidence_incomplete")
         if outcome == "PASS":
             outcome = "WARN"
-    complete = (fully_elapsed and cutoff >= at(day, 16) and not missing and len(versions) == 1
-                and len(identities) == 1 and len(ctp["runs"]) == len(stock["runs"]) == 1
-                and len(sources["ctp"]) == len(sources["stock"]) == 1
-                and outcome in ("PASS", "WARN") and config["image_sha"] in {item[1] for item in identities}
+    complete = (fully_elapsed and not windowed and ctp_run is None and stock_run is None and not as_of
+                and not live_samples and cutoff >= at(day, 16) and not missing and identity["status"] == "PASS"
                 and runtime.get("continuous_history_coverage", {}).get("ratio") == 1
-                and all(report["status"] == "read" for report in (ctp, stock, runtime)))
-    result = {"schema": 1, "observer_revision": config["revision"], "date": day.strftime("%Y%m%d"),
+                and all(report["status"] == "read" for report in (ctp, stock, runtime))
+                and stock.get("strict_as_of_context_status") == "read")
+    result = {"schema": REPORT_SCHEMA, "observer_revision": config["revision"], "date": day.strftime("%Y%m%d"),
+              "scope": {"kind": "window" if windowed or ctp_run or stock_run or as_of or live_samples else "daily",
+                        "project": config["project"], "service": config["service"],
+                        "image_sha": config["image_sha"], "collection_revision": config.get("collection_revision"),
+                        "symbols": sorted(config["symbols"]), "interval_seconds": config["interval_seconds"]},
+              "identity": identity, "listing_refresh_errors": list(listing_errors.values()),
+              "host_evidence_sha256": evidence_digest(samples, events),
+              "reliability_accepted": complete and outcome == "PASS",
               "timezone": "Asia/Shanghai", "window_start": stamp(left), "window_end": stamp(right),
               "sampled_observer_revisions": sorted({row["observer_revision"] for row in samples_in_window}),
               "cutoff": stamp(cutoff), "cutoff_us": cutoff, "ctp_run_filter": ctp_run,
@@ -237,7 +292,8 @@ def render_day(report):
     ctp, stock, dual, runtime, resources = (report[k] for k in ("ctp", "stock", "dual", "runtime", "resources"))
     heading = (f"## {report['date']} · {report['quality']}\n\n"
                f"窗口 {report['window_start']} 至 {report['window_end']}。截止 {report['cutoff']}。"
-               f"完整交易时段 {report['full_trading_session_elapsed']}，完整观察日 {report['complete_observation_day']}。\n\n")
+               f"完整交易时段 {report['full_trading_session_elapsed']}，完整观察日 {report['complete_observation_day']}，"
+               f"可靠性通过 {report['reliability_accepted']}。\n\n")
     identity = (f"- 观察器 `{report['observer_revision']}`。正式采集版本 "
                 f"`{', '.join(report['collection_revisions']) or 'UNKNOWN'}`。\n"
                 f"- CTP Run `{', '.join(ctp['runs']) or 'UNKNOWN'}`。股票 Run "
@@ -280,6 +336,40 @@ def render_day(report):
                     f"Block IO 等计数增量 `{resources['docker_counters_delta_bytes']}` B，"
                     f"观察证据 {resources['observation_evidence_bytes']} B。",
                     f"- 人工检查项 {'、'.join(report['manual_review']) or '无'}。"))
+    gate = report["identity"]
+    summary.append(f"- 正式采集身份 {gate['status']}，异常键 {list(gate['conflicts'])}，"
+                   f"待核验 {list(gate['missing']) + gate['unverified']}。")
+    if selection := report.get("historical_evidence"):
+        summary.append(f"- 日报证据 {selection}。")
+    grouped = {}
+    for item in ctp["subscription_issues"]:
+        key = (item["product"], item["kind"], item["severity"], item["recovered_us"] is not None)
+        grouped.setdefault(key, []).append(item)
+    for (product, kind, severity, recovered), items in sorted(grouped.items()):
+        first = min(item["first_us"] for item in items)
+        last = max(item["last_us"] for item in items)
+        phases = sorted({phase for item in items for phase in item["phases"]})
+        recovery = stamp(max(item["recovered_us"] for item in items)) if recovered else "未证实"
+        summary.append(f"- {product} {kind} {severity}，影响 {len({item['contract'] for item in items})} 个合约，"
+                       f"{stamp(first)} 至 {stamp(last)}，时段 {phases}，最后确认恢复 {recovery}。")
+    for run, item in runtime.get("active_subscription_failures", {}).items():
+        summary.append(f"- Runtime Run {run} 确认订阅失败自 {stamp(item['first_us'])} 至 {stamp(item['last_us'])}，"
+                       f"最多 {item['peak_contracts']} 个，恢复 {stamp(item['recovered_us']) or '未证实'}。")
+    for product, item in ctp["products"].items():
+        listing = item["listing"]
+        excluded = item["published_missing_from_targets"]
+        extra = item["targets_absent_from_publication"]
+        runtime_extra = item["runtime_targets_outside_market_run"]
+        if excluded or extra or runtime_extra or listing["stale"] or listing["source_error"] or listing["published"] is None:
+            summary.append(f"- {product} 清单来源日 {listing['source_day']}，缺目标 "
+                           f"{len(excluded) if excluded is not None else 'UNKNOWN'} 个，"
+                           f"清单外目标 {len(extra) if extra is not None else 'UNKNOWN'} 个，"
+                           f"Runtime 清单外目标 {len(runtime_extra)} 个，陈旧 {listing['stale']}，"
+                           f"来源失败 {bool(listing['source_error'])}。")
+    if report["listing_refresh_errors"]:
+        first = min(item["first_us"] for item in report["listing_refresh_errors"])
+        last = max(item["last_us"] for item in report["listing_refresh_errors"])
+        summary.append(f"- 清单来源失败自 {stamp(first)} 至 {stamp(last)}，需核对该日正式清单。")
     if timed := report.get("m1_timed_recompute"):
         summary.append(f"- M1 定时窗复算 {timed['status']}，"
                        f"{fmt(timed['overlap']) if timed.get('overlap') else 'UNKNOWN'}。")
@@ -290,8 +380,15 @@ def write_atomic(path, contents):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
         stream.write(contents)
+        stream.flush()
+        os.fsync(stream.fileno())
         temp = Path(stream.name)
     os.replace(temp, path)
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
 
 
 def encode(value):
@@ -299,46 +396,248 @@ def encode(value):
 
 
 def persist_report(output, report, markdown):
-    # Bind revision identity to both inputs and audit output. The manifest/JSON is written last.
-    data = encode(report)
-    digest = hashlib.sha256(data.encode()).hexdigest()
-    revision = output / "revisions" / digest
-    paths = (revision.with_suffix(".json"), revision.with_suffix(".md"))
-    if not all(path.exists() for path in paths):
-        write_atomic(paths[1], markdown)
-        write_atomic(paths[0], data)
-    return digest
-
-
-def publish_day(state, report, stage):
-    output = state / "reports" / report["date"]
-    markdown = render_day(report)
-    with lock(state, ".publish-lock"):
-        digest = persist_report(output, report, markdown)
-        stage_path = output / (stage + ".json")
-        previous = read_pointer(stage_path)
-        other = read_pointer(output / "close.json") if stage == "review" else None
-        parent = other if other else previous
-        if previous and previous["revision"] == digest:
+    # Preserve damaged revisions and publish a separately addressed replacement.
+    while True:
+        data = encode(report)
+        digest = hashlib.sha256(data.encode()).hexdigest()
+        revision = output / "revisions" / digest
+        json_path, md_path = revision.with_suffix(".json"), revision.with_suffix(".md")
+        if not json_path.exists() and not json_path.is_symlink():
+            write_atomic(md_path, markdown)
+            write_atomic(json_path, data)
             return digest
-        if parent:
-            old = json.loads((output / "revisions" / (parent["revision"] + ".json")).read_text())
-            changes = {"before": parent["revision"], "ctp_watermark_before": old["ctp"]["watermark"],
-                       "ctp_watermark_after": report["ctp"]["watermark"], "stock_watermark_before": old["stock"]["watermark"],
-                       "stock_watermark_after": report["stock"]["watermark"],
-                       "phase_counts_before": old["ctp"]["phases"], "phase_counts_after": report["ctp"]["phases"]}
-        else:
-            changes = None
-        write_atomic(output / (stage + ".md"), markdown + (f"\n修订对照 `{changes}`。\n" if changes else ""))
-        write_atomic(stage_path, encode({"revision": digest, "cutoff": report["cutoff"], "changes": changes}))
+        try:
+            read_json_record(json_path, digest)
+        except (OSError, ValueError):
+            report = {**report, "publication": {**report["publication"], "replaces_damaged_revision": digest}}
+            continue
+        if not md_path.exists():
+            write_atomic(md_path, markdown)
+        return digest
+
+
+def report_directory(state, day):
+    return state / "reports" / day.strftime("%Y%m%d") / "v2"
+
+
+def stage_cutoff(day, stage):
+    return at(day, 16) if stage == "close" else at(day + timedelta(days=1), 8, 40)
+
+
+def report_readable(report):
+    return (report["calendar"]["ctp"] == "CLOSED" and report["calendar"]["stock"] == "closed"
+            or (all(report[source]["status"] == "read" for source in ("ctp", "stock", "runtime"))
+                and report["stock"].get("strict_as_of_context_status") != "unavailable"))
+
+
+def read_json_record(path, digest=None):
+    if path.is_symlink():
+        raise ValueError("report evidence symlink")
+    data = path.read_bytes()
+    if digest is not None and hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("report evidence fingerprint mismatch")
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise ValueError("invalid report object")
+    return value
+
+
+def is_digest(value, length=64):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{" + str(length) + r"}", value) is not None
+
+
+def validate_evidence(config, day, report, cutoff, stage):
+    published = report["publication"]
+    captured = report["cutoff_us"]
+    if (report["schema"] != REPORT_SCHEMA or report["date"] != day.strftime("%Y%m%d")
+            or report["timezone"] != "Asia/Shanghai" or published["stage"] != stage
+            or type(captured) is not int or not stage_cutoff(day, stage) <= captured <= cutoff
+            or report["cutoff"] != stamp(captured) or report["window_start"] != stamp(at(day, 0))
+            or report["window_end"] != stamp(min(captured, at(day + timedelta(days=1), 0)))
+            or report["ctp_run_filter"] is not None or report["stock_run_filter"] is not None
+            or not is_digest(report["observer_revision"], 40)):
+        raise ValueError("report identity or time scope mismatch")
+    expected = {"kind": "daily", "project": config["project"], "service": config["service"],
+                "image_sha": config["image_sha"], "collection_revision": config["collection_revision"],
+                "symbols": sorted(config["symbols"]), "interval_seconds": config["interval_seconds"]}
+    if report["scope"] != expected:
+        raise ValueError("report deployment or stock scope mismatch")
+    identity = report["identity"]
+    deployments = identity["deployments"]
+    if identity["status"] == "PASS" and (len(deployments) != 1
+            or deployments[0][1] != expected["image_sha"]
+            or deployments[0][4] != expected["collection_revision"]
+            or any(len(identity["runs"][role]) != 1 or len(identity["processes"][role]) != 1
+                   for role in ("ctp", "stock"))):
+        raise ValueError("report formal identity mismatch")
+    if report["quality"] not in ("PASS", "WARN", "FAIL", "UNKNOWN") or (
+            report["reliability_accepted"] != (report["complete_observation_day"] and report["quality"] == "PASS")):
+        raise ValueError("report quality mismatch")
+    if report["complete_observation_day"] and (identity["status"] != "PASS" or not report_readable(report)
+            or not report["full_trading_session_elapsed"] or captured < at(day, 16)
+            or report["observation_slots"]["ratio"] != 1
+            or report["runtime"]["continuous_history_coverage"]["ratio"] != 1
+            or not report["ctp"]["watermark"]["id"] or report["stock"]["watermark"]["quote_id"] is None):
+        raise ValueError("report complete day is unsupported")
+    for source, key, field, scale in (
+            ("ctp", "watermark", "committed_us", 1), ("stock", "watermark", "committed_ms", 1000),
+            ("runtime", None, "snapshot_watermark_us", 1)):
+        data = report[source] if key is None else report[source].get(key) or {}
+        value = data.get(field)
+        if value is not None and (type(value) is not int or not 0 <= value * scale <= captured):
+            raise ValueError("source watermark outside cutoff")
+        if report[source]["status"] == "read" and key is not None:
+            mark_id = data.get("id" if source == "ctp" else "batch_id")
+            if mark_id is not None and (type(mark_id) is not int or mark_id < 0):
+                raise ValueError("invalid source watermark")
+    samples, events, _ = evidence_for(config, day, captured)
+    if report["host_evidence_sha256"] != evidence_digest(samples, events):
+        raise ValueError("original observation evidence changed or unavailable")
+    end = min(captured, at(day + timedelta(days=1), 0))
+    the_day = [sample for sample in samples if at(day, 0) <= sample["observed_us"] <= end]
+    slots = {slot for slot in required_observation_slots(day, report["calendar"]) if slot < end}
+    measured = assess_identity(config, day, the_day, report["ctp"], report["stock"], report["runtime"], slots)
+    if encode(measured) != encode(identity):
+        raise ValueError("reported formal identity does not match observation evidence")
+
+
+def history(config, day, cutoff):
+    """Read only revisions that carry a valid publication record and bound report."""
+    output = report_directory(config["state"], day)
+    reports, errors = [], []
+    for path in sorted((output / "history").glob("*.json")):
+        try:
+            if not is_digest(path.stem):
+                raise ValueError("invalid publication record name")
+            entry = read_json_record(path, path.stem)
+            stage = entry["stage"]
+            digest = entry["revision"]
+            if stage not in ("close", "review") or not is_digest(digest):
+                raise ValueError("invalid publication stage or revision")
+            if type(entry["cutoff_us"]) is not int or type(entry["attempted_us"]) is not int:
+                raise ValueError("invalid publication times")
+            if entry["cutoff_us"] > cutoff:
+                continue
+            report = read_json_record(output / "revisions" / (digest + ".json"), digest)
+            validate_evidence(config, day, report, cutoff, stage)
+            if (entry["cutoff_us"] != report["cutoff_us"] or entry["readable"] != report_readable(report)
+                    or entry["attempted_us"] < entry["cutoff_us"]):
+                raise ValueError("publication record does not match report")
+            reports.append((entry, report))
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+            errors.append({"publication": path.name, "reason": str(error)})
+    for stage in ("close", "review"):
+        path = output / (stage + ".json")
+        if not path.exists() and not path.is_symlink():
+            continue
+        try:
+            pointer = read_json_record(path)
+            if pointer["stage"] != stage or not is_digest(pointer["revision"]):
+                raise ValueError("invalid stage pointer")
+            if type(pointer["cutoff_us"]) is not int:
+                raise ValueError("invalid pointer cutoff")
+            if pointer["cutoff_us"] <= cutoff and not any(pointer == entry for entry, _ in reports):
+                raise ValueError("stage pointer has no verified publication")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append({"publication": path.name, "reason": str(error)})
+    return reports, errors
+
+
+def rank(entry):
+    return entry["cutoff_us"], entry["stage"] == "review", entry["attempted_us"], entry["revision"]
+
+
+def latest_readable(reports, stage=None):
+    return max(((entry, report) for entry, report in reports if entry["readable"]
+                and (stage is None or entry["stage"] == stage)),
+               key=lambda candidate: rank(candidate[0]), default=(None, None))
+
+
+def publish_day(config, report, stage, attempted_us):
+    day = parse_day(report["date"])
+    if attempted_us < report["cutoff_us"]:
+        raise ValueError("attempt precedes the evidence cutoff")
+    state = config["state"]
+    output = report_directory(state, day)
+    with lock(state, ".publish-lock"):
+        past, _ = history(config, day, max(attempted_us, report["cutoff_us"]))
+        previous, old = latest_readable(past)
+        existing, _ = latest_readable(past, stage)
+        report = {**report, "publication": {"stage": stage}}
+        validate_evidence(config, day, report, report["cutoff_us"], stage)
+        markdown = render_day(report)
+        digest = persist_report(output, report, markdown)
+        readable = report_readable(report)
+        if readable and existing and existing["revision"] == digest:
+            write_stage_pointer(output, stage, existing, markdown)
+            return digest
+        entry = {"revision": digest, "stage": stage, "cutoff_us": report["cutoff_us"],
+                 "attempted_us": attempted_us, "readable": readable,
+                 "previous_revision": previous["revision"] if previous else None}
+        if old:
+            entry["changes"] = {key: {"before": old[source].get(field), "after": report[source].get(field)}
+                                for key, source, field in (
+                                    ("market", "ctp", "watermark"), ("stock", "stock", "watermark"),
+                                    ("runtime", "runtime", "snapshot_watermark_us"), ("phases", "ctp", "phases"))}
+        journal = encode(entry)
+        write_atomic(output / "history" / (hashlib.sha256(journal.encode()).hexdigest() + ".json"), journal)
+        if readable and (existing is None or rank(entry) >= rank(existing)):
+            write_stage_pointer(output, stage, entry, markdown)
     return digest
 
 
-def read_pointer(path):
+def write_stage_pointer(output, stage, entry, markdown):
+    pointer = output / (stage + ".json")
     try:
-        return json.loads(path.read_text())
-    except FileNotFoundError:
-        return None
+        if read_json_record(pointer) == entry and (output / (stage + ".md")).is_file():
+            return
+    except (OSError, ValueError):
+        pass
+    write_atomic(output / (stage + ".md"), markdown + f"\n修订对照 `{entry.get('changes')}`。\n")
+    write_atomic(pointer, encode(entry))
+
+
+def summarize_day(config, day, cutoff):
+    records, errors = history(config, day, cutoff)
+    selected, report = latest_readable(records)
+    latest_entry, latest_report = max(records, key=lambda pair: (pair[0]["attempted_us"], rank(pair[0])),
+                                      default=(None, None))
+    if selected is None:
+        report = make_report(config, day, cutoff)
+    else:
+        report = dict(report)
+    legacy = report_directory(config["state"], day).parent
+    current = {"status": "not_recomputed"} if selected else {
+        "status": "read" if report_readable(report) else "unavailable",
+        "sources": source_read_states(report)}
+    if latest_entry:
+        current["last_attempt"] = {**latest_entry, "sources": source_read_states(latest_report),
+                                   "quality": latest_report["quality"]}
+    unresolved = {key: details for entry, candidate in records
+                  if selected and not entry["readable"] and entry["attempted_us"] >= selected["attempted_us"]
+                  and entry["cutoff_us"] >= selected["cutoff_us"]
+                  for key, details in candidate["identity"]["conflicts"].items()}
+    if unresolved:
+        current["unresolved_conflicts"] = unresolved
+        current["selected_quality"] = report["quality"]
+        report["complete_observation_day"] = False
+        report["reliability_accepted"] = False
+        report["quality"] = "FAIL"
+        report["manual_review"] = sorted(set(report["manual_review"]) | set(unresolved))
+    report["historical_evidence"] = {
+        "selected": selected, "current_read": current, "validation_errors": errors,
+        "legacy_reports_require_revalidation": any((legacy / (stage + ".json")).exists()
+                                                    for stage in ("close", "review")),
+    }
+    return report
+
+
+def source_read_states(report):
+    states = {source: {"status": report[source]["status"], "reason": report[source].get("read_error")}
+              for source in ("ctp", "stock", "runtime")}
+    if report["stock"].get("strict_as_of_context_status") == "unavailable":
+        states["stock_as_of"] = {"status": "unavailable", "reason": report["stock"]["strict_as_of_context_errors"]}
+    return states
 
 
 def partial_projection(report):
@@ -369,11 +668,13 @@ def partial_projection(report):
 
 def summaries(config, first, last, cutoff):
     days, longest, streak, stable = [], 0, 0, None
+    reliable, longest_reliable, accepted_identity = 0, 0, None
     day = first
     while day <= last:
-        report = make_report(config, day, cutoff)
+        report = summarize_day(config, day, cutoff)
         days.append(report)
-        version = (report["collection_revisions"], report["container_identities"])
+        identity = report["identity"]
+        version = (identity["deployments"], identity["processes"], identity["runs"])
         if report["complete_observation_day"]:
             streak = (streak + 1) if stable == version else 1
             stable = version
@@ -381,6 +682,13 @@ def summaries(config, first, last, cutoff):
         elif report["calendar"]["ctp"] != "CLOSED" or report["calendar"]["stock"] != "closed":
             streak = 0
             stable = None
+        if report["reliability_accepted"]:
+            reliable = reliable + 1 if accepted_identity == version else 1
+            accepted_identity = version
+            longest_reliable = max(longest_reliable, reliable)
+        elif report["calendar"]["ctp"] != "CLOSED" or report["calendar"]["stock"] != "closed":
+            reliable = 0
+            accepted_identity = None
         day += timedelta(days=1)
     growth = [d["resources"]["retained_growth_bytes"] for d in days if d["complete_observation_day"]
               and d["resources"]["retained_growth_bytes"] is not None]
@@ -401,28 +709,37 @@ def summaries(config, first, last, cutoff):
         "docker_log_occupancy": "UNKNOWN" if not any(
             d["resources"]["docker_log_file_bytes"] for d in days) else "reported separately",
     }
-    return {"schema": 1, "timezone": "Asia/Shanghai", "cutoff": stamp(cutoff),
+    return {"schema": REPORT_SCHEMA, "timezone": "Asia/Shanghai", "cutoff": stamp(cutoff),
+            "reliability_accepted_days": sum(day["reliability_accepted"] for day in days),
+            "current_consecutive_reliability_days": reliable,
+            "longest_consecutive_reliability_days": longest_reliable,
+            "open_day_quality": dict(Counter(day["quality"] for day in days
+                                             if day["calendar"]["ctp"] != "CLOSED"
+                                             or day["calendar"]["stock"] != "closed")),
             "complete_days": sum(day["complete_observation_day"] for day in days),
             "current_consecutive_complete_days": streak, "longest_consecutive_complete_days": longest,
             "capacity": forecasts, "days": days}
 
 
+def reconcile(config, day, stage, cutoff, now, *, skip_completed=False):
+    records, _ = history(config, day, now)
+    if skip_completed and any(entry["stage"] == stage and entry["cutoff_us"] >= cutoff
+                              and entry["readable"] for entry, _ in records):
+        return
+    report = make_report(config, day, cutoff)
+    digest = publish_day(config, report, stage, now)
+    print(f"{day} {stage} {report['quality']} {digest}", flush=True)
+
+
 def auto(config, now):
     state, today = config["state"], now.date()
-    scheduled = [(today - timedelta(days=1), "close", today - timedelta(days=1), 16, 0)]
-    if us(now) >= at(today, 8, 40):
-        scheduled.append((today - timedelta(days=1), "review", today, 8, 40))
-    if us(now) >= at(today, 16):
-        scheduled.append((today, "close", today, 16, 0))
+    yesterday = today - timedelta(days=1)
+    scheduled = [(yesterday, "close"), (yesterday, "review"), (today, "close")]
     with lock(state, ".report-lock"):
-        for day, stage, cutoff_day, hour, minute in scheduled:
-            cutoff = at(cutoff_day, hour, minute)
-            pointer = state / "reports" / day.strftime("%Y%m%d") / (stage + ".json")
-            if pointer.exists() and stage == "close":
-                continue
-            report = make_report(config, day, cutoff)
-            digest = publish_day(state, report, stage)
-            print(f"{day} {stage} {report['quality']} {digest}", flush=True)
+        for day, stage in scheduled:
+            cutoff = stage_cutoff(day, stage)
+            if cutoff <= us(now):
+                reconcile(config, day, stage, cutoff, us(now), skip_completed=True)
 
 
 def parse_stamp(raw):
@@ -442,6 +759,10 @@ def main():
     observe_args = commands.add_parser("observe")
     observe_args.add_argument("--force", action="store_true")
     commands.add_parser("auto")
+    repair = commands.add_parser("reconcile")
+    repair.add_argument("--date", type=parse_day, required=True)
+    repair.add_argument("--stage", choices=("close", "review"), required=True)
+    repair.add_argument("--cutoff", type=parse_stamp)
     audit_args = commands.add_parser("audit")
     audit_args.add_argument("--date", type=parse_day, required=True)
     for option in ("cutoff", "window-start", "window-end", "as-of"):
@@ -474,6 +795,14 @@ def main():
         cutoff = args.cutoff if args.cutoff is not None else us(now)
         if cutoff > us(now):
             parser.error("cutoff must not be in the future")
+        if args.command == "reconcile":
+            nominal = stage_cutoff(args.date, args.stage)
+            cutoff = args.cutoff if args.cutoff is not None else nominal
+            if not nominal <= cutoff <= us(now):
+                parser.error("reconciliation cutoff must be at or after the scheduled stage and no later than now")
+            with lock(config["state"], ".report-lock"):
+                reconcile(config, args.date, args.stage, cutoff, us(now))
+            return 0
         if args.command == "audit":
             if any(value and not re.fullmatch("[0-9a-f]{32}", value) for value in (args.ctp_run, args.stock_run)):
                 parser.error("Run ID must be 32 lowercase hex characters")
@@ -488,7 +817,10 @@ def main():
             report = summaries(config, args.first, args.last, cutoff)
             markdown = ("# WSL 跨日质量审计\n\n"
                         f"完整观察日 {report['complete_days']}，当前连续 {report['current_consecutive_complete_days']}，"
-                        f"最长连续 {report['longest_consecutive_complete_days']}。\n\n"
+                        f"最长连续 {report['longest_consecutive_complete_days']}。\n"
+                        f"可靠性通过 {report['reliability_accepted_days']}，"
+                        f"最长连续 {report['longest_consecutive_reliability_days']}。\n"
+                        f"交易日质量 {report['open_day_quality']}。\n\n"
                         f"容量估算 `{report['capacity']}`。\n\n" +
                         "\n".join(render_day(day) for day in report["days"]))
             output = config["state"] / "manual" / f"{args.first:%Y%m%d}-{args.last:%Y%m%d}"
