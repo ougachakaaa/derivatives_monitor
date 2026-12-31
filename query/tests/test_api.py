@@ -61,6 +61,22 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertFalse(Path(str(path) + "-wal").exists())
 
+    def test_market_bars_v2_isolated_read(self):
+        path = self.database()
+        self.assertEqual(self.client.get("/api/market-bars?day=20260904").status_code, 503)
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                PRAGMA user_version=2;
+                UPDATE dataset SET schema_version=2;
+                CREATE TABLE market_bars(id INTEGER, InstrumentID TEXT, bucket_start_us INTEGER);
+                INSERT INTO market_bars VALUES(1,'IF2609',100), (2,'IF2609',200), (3,'IH2609',300);
+            """)
+        response = self.client.get("/api/market-bars?day=20260904&instrument=IF2609&limit=1")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([row["id"] for row in response.json()["rows"]], [2])
+        self.assertEqual(self.client.get("/api/market-bars?day=20260904&limit=201").status_code, 400)
+        self.assertEqual(self.client.get("/api/market-bars?day=20260903").status_code, 404)
+
     def test_live_wal_latest_commits_and_no_reader_files(self):
         db = self.database(active=True)
         os.chmod(self.directory, 0o555)

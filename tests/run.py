@@ -39,6 +39,9 @@ def profiles(profile):
     if profile == 'docs':
         return checks + [step('repository-check-tests', [sys.executable, '-m', 'unittest',
                               'tests.test_repository_checks', '-v'])]
+    if profile == 'archive':
+        return checks + [step('archive', [sys.executable, '-m', 'unittest', 'tests.test_archive',
+                                         'tests.test_verify_market', 'tests.test_live_evidence', '-v'])]
     checks += [step('verification-tests', [sys.executable, '-m', 'unittest',
                     'tests.test_repository_checks', 'tests.test_verification_runner', '-v'])]
     if profile == 'analytics-contract':
@@ -170,7 +173,7 @@ def git(*args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('profile', choices=('docs', 'analytics-contract', 'analytics', 'offline',
+    parser.add_argument('profile', choices=('docs', 'archive', 'analytics-contract', 'analytics', 'offline',
                                             'native', 'native-recovery', 'browser', 'packaging', 'docker', 'docker-recovery'))
     args = parser.parse_args()
     timestamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
