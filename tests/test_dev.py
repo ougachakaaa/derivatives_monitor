@@ -86,8 +86,9 @@ class DevDoctorTests(unittest.TestCase):
                     cwd=spec.cwd, env=spec.environment, capture_output=True,
                     text=True, check=True, timeout=10,
                 )
+                # The query.app package is launched from the repository root.
                 self.assertEqual(json.loads(result.stdout),
-                                 [str(root / "query"), str(caller / "calendars"), str(caller / "references")])
+                                 [str(root), str(caller / "calendars"), str(caller / "references")])
             self.assertEqual(list(caller.iterdir()), [])
 
     def run_main(self, argv, *, cwd, environ=None):

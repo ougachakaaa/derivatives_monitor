@@ -717,7 +717,7 @@ def supervise_component(spec: ProcessSpec, stop_timeout: float = STOP_TIMEOUT_SE
 
 
 def query_environment(base: dict[str, str], invocation_cwd: Path) -> dict[str, str]:
-    """Resolve reference paths before switching to the Query working directory."""
+    """Resolve Query reference paths against the caller before launching from the repository root."""
     environment = base.copy()
     for name in ("MARKET_CALENDAR_DIR", "SKEW_REFERENCE_DIR"):
         if name in environment:
