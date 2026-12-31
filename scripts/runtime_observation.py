@@ -360,6 +360,10 @@ def render_day(report):
     summary.append(f"- 正式采集身份 {gate['status']}，异常键 {list(gate['conflicts'])}，"
                    f"待核验 {list(gate['missing']) + gate['unverified']}。")
     if selection := report.get("historical_evidence"):
+        current = selection["current_read"]
+        if selection["selected"] and current.get("unverified_newer_revisions"):
+            summary.append(f"- 历史展示采用已验证的 {current['selected_quality']} 报告，"
+                           f"较新修订待核验，当前验收为 {report['quality']}。")
         summary.append(f"- 日报证据 {selection}。")
     grouped = {}
     for item in ctp["subscription_issues"]:
@@ -545,58 +549,105 @@ def validate_evidence(config, day, report, cutoff, stage):
         raise ValueError("reported formal identity does not match observation evidence")
 
 
+def validate_publication(day, entry):
+    stage = entry["stage"]
+    if stage not in ("close", "review") or not is_digest(entry["revision"]):
+        raise ValueError("invalid publication stage or revision")
+    if (type(entry["cutoff_us"]) is not int or type(entry["attempted_us"]) is not int
+            or not stage_cutoff(day, stage) <= entry["cutoff_us"] <= entry["attempted_us"]
+            or type(entry["readable"]) is not bool):
+        raise ValueError("invalid publication times or readability")
+
+
+def bound_report(config, day, output, entry):
+    report = read_json_record(output / "revisions" / (entry["revision"] + ".json"), entry["revision"])
+    if entry["cutoff_us"] != report["cutoff_us"] or entry["readable"] != report_readable(report):
+        raise ValueError("publication record does not match report")
+    validate_evidence(config, day, report, entry["cutoff_us"], entry["stage"])
+    return report
+
+
 def history(config, day, cutoff):
-    """Read only revisions that carry a valid publication record and bound report."""
+    """Keep verified publications separate from scoped evidence of missing publications."""
     output = report_directory(config["state"], day)
     reports, errors = [], []
+    pointers, journals, unscoped, suspects = {}, {}, {}, {}
+    # The writer publishes history before advancing the pointer. Read pointers first.
+    for stage in ("close", "review"):
+        path = output / (stage + ".json")
+        try:
+            pointer = read_json_record(path)
+            validate_publication(day, pointer)
+            if pointer["stage"] != stage or not pointer["readable"]:
+                raise ValueError("invalid stage pointer")
+            pointers[path.name] = pointer
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append({"publication": path.name, "reason": str(error)})
+
     for path in sorted((output / "history").glob("*.json")):
-        publication = None
         try:
             if not is_digest(path.stem):
                 raise ValueError("invalid publication record name")
             entry = read_json_record(path, path.stem)
-            stage = entry["stage"]
-            digest = entry["revision"]
-            if stage not in ("close", "review") or not is_digest(digest):
-                raise ValueError("invalid publication stage or revision")
-            if (type(entry["cutoff_us"]) is not int or type(entry["attempted_us"]) is not int
-                    or not stage_cutoff(day, stage) <= entry["cutoff_us"] <= entry["attempted_us"]
-                    or type(entry["readable"]) is not bool):
-                raise ValueError("invalid publication times or readability")
-            if entry["cutoff_us"] > cutoff:
-                continue
-            publication = entry
-            report = read_json_record(output / "revisions" / (digest + ".json"), digest)
-            validate_evidence(config, day, report, cutoff, stage)
-            if entry["cutoff_us"] != report["cutoff_us"] or entry["readable"] != report_readable(report):
-                raise ValueError("publication record does not match report")
-            reports.append((entry, report))
-        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-            issue = {"publication": path.name, "reason": str(error)}
-            if publication is not None:
-                issue["unverified_revision"] = publication
-            else:
-                issue["unverified_journal"] = True
-            errors.append(issue)
-    for stage in ("close", "review"):
-        path = output / (stage + ".json")
-        if not path.exists() and not path.is_symlink():
-            continue
-        issue = {"publication": path.name}
-        try:
-            pointer = read_json_record(path)
-            if pointer["stage"] != stage or not is_digest(pointer["revision"]):
-                raise ValueError("invalid stage pointer")
-            if (type(pointer["cutoff_us"]) is not int or type(pointer["attempted_us"]) is not int
-                    or not stage_cutoff(day, stage) <= pointer["cutoff_us"] <= pointer["attempted_us"]):
-                raise ValueError("invalid pointer times")
-            if pointer["cutoff_us"] <= cutoff and not any(pointer == entry for entry, _ in reports):
-                if not any(entry["stage"] == stage for entry, _ in reports):
-                    issue["unverified_revision"] = pointer
-                raise ValueError("stage pointer has no verified publication")
+            validate_publication(day, entry)
         except (OSError, ValueError, KeyError, TypeError) as error:
-            errors.append({**issue, "reason": str(error)})
+            unscoped[path.name] = {"publication": path.name, "reason": str(error), "unverified_journal": True}
+            continue
+        journals[path.name] = entry
+        # A later append can preserve the scope of a missing record for older cutoffs.
+        predecessors = entry.get("unverified_predecessors")
+        if isinstance(predecessors, dict):
+            for name, predecessor in predecessors.items():
+                try:
+                    if not name.endswith(".json") or not is_digest(name[:-5]):
+                        raise ValueError("invalid predecessor name")
+                    validate_publication(day, predecessor)
+                    suspects[name] = predecessor
+                except (ValueError, KeyError, TypeError):
+                    continue
+        if entry["cutoff_us"] > cutoff:
+            continue
+        try:
+            reports.append((entry, bound_report(config, day, output, entry)))
+        except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError) as error:
+            errors.append({"publication": path.name, "reason": str(error), "unverified_revision": entry})
+
+    for path, pointer in pointers.items():
+        name = publication_name(encode(pointer))
+        if journals.get(name) == pointer or any(pointer == entry for entry in journals.values()):
+            continue
+        reason = "stage pointer has no verified publication"
+        if any((entry["stage"], entry["revision"]) == (pointer["stage"], pointer["revision"])
+               for entry in journals.values()):
+            # Pointer-only edits to an already journaled revision add no evidence.
+            if pointer["cutoff_us"] <= cutoff:
+                errors.append({"publication": path, "reason": reason})
+            continue
+        try:
+            bound_report(config, day, output, pointer)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError) as error:
+            if pointer["cutoff_us"] <= cutoff:
+                errors.append({"publication": path, "reason": f"{reason}: {error}"})
+            continue
+        suspects[name] = {key: pointer[key] for key in ("stage", "revision", "cutoff_us", "attempted_us", "readable")}
+
+    for name in sorted(suspects.keys() - journals.keys()):
+        predecessor = suspects[name]
+        damage = unscoped.pop(name, None)
+        if predecessor["cutoff_us"] <= cutoff:
+            reason = "stage pointer has no verified publication"
+            if damage:
+                reason = f"{reason}: {damage['reason']}"
+            errors.append({"publication": name, "reason": reason, "unverified_revision": predecessor,
+                           "pointer_publication": True})
+    errors.extend(unscoped.values())
     return reports, errors
+
+
+def publication_name(journal):
+    return hashlib.sha256(journal.encode()).hexdigest() + ".json"
 
 
 def rank(entry):
@@ -634,13 +685,17 @@ def publish_day(config, report, stage, attempted_us):
         if readable and (revalidated := sorted({error["publication"] for error in errors
                                                 if error.get("unverified_journal")})):
             entry["revalidated_publications"] = revalidated
+        if readable and (predecessors := {error["publication"]: error["unverified_revision"] for error in errors
+                                         if error.get("pointer_publication")
+                                         and error["unverified_revision"]["stage"] == stage}):
+            entry["unverified_predecessors"] = predecessors
         if old:
             entry["changes"] = {key: {"before": old[source].get(field), "after": report[source].get(field)}
                                 for key, source, field in (
                                     ("market", "ctp", "watermark"), ("stock", "stock", "watermark"),
                                     ("runtime", "runtime", "snapshot_watermark_us"), ("phases", "ctp", "phases"))}
         journal = encode(entry)
-        write_atomic(output / "history" / (hashlib.sha256(journal.encode()).hexdigest() + ".json"), journal)
+        write_atomic(output / "history" / publication_name(journal), journal)
         if readable and (existing is None or rank(entry) >= rank(existing)):
             write_stage_pointer(output, stage, entry, markdown)
     return digest

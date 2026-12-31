@@ -17,7 +17,7 @@ from data_provider.tests.runtime_fixture import create_runtime_schema
 from scripts.observation_audit import (BAR, SECOND, at, calendar_day, ctp_report, expected_buckets,
                                        runtime_report, subscription_issues)
 from scripts.observation_host import append, gap_event, observe, read_records, schedule, target_container
-from scripts.runtime_observation import (auto, main, make_report, partial_projection, publish_day,
+from scripts.runtime_observation import (auto, main, make_report, partial_projection, publish_day, reconcile,
                                          render_day, stamp, summaries)
 from stock_collector.store import DayStore
 
@@ -655,6 +655,168 @@ class ObservationTest(unittest.TestCase):
             self.assertEqual(restored["reliability_accepted_days"], 1)
             self.assertEqual(restored["days"][0]["historical_evidence"]["selected"]["revision"], digest)
             self.assertFalse(path.exists())
+
+    def repeated_publication(self, db, stage="review"):
+        close_at = at(DAY, 16)
+        first = at(DAY + timedelta(days=1), 8, 40) if stage == "review" else close_at
+        latest = first + SECOND
+        publish_day(self.config, make_report(self.config, DAY, close_at), "close", close_at)
+        previous = publish_day(self.config, make_report(self.config, DAY, first), stage, first)
+        with db:
+            db.execute("UPDATE market_bars SET first_received_us=last_received_us+1 WHERE id=1")
+        report = make_report(self.config, DAY, latest)
+        self.assertIn("IF_invalid_bar_time", report["manual_review"])
+        publish_day(self.config, report, stage, latest)
+        folder = self.config["state"] / "reports" / DAY_ID / "v2"
+        pointer = folder / f"{stage}.json"
+        journal = folder / "history" / (hashlib.sha256(pointer.read_bytes()).hexdigest() + ".json")
+        self.assertTrue(journal.is_file())
+        self.assertTrue((self.data / f"{DAY_ID}.sqlite-wal").is_file())
+        self.assert_day_selection(latest, "FAIL", False, json.loads(pointer.read_bytes())["revision"])
+        return first, latest, previous, pointer, journal
+
+    def assert_day_selection(self, cutoff, quality, accepted, revision):
+        result = summaries(self.config, DAY, DAY, cutoff)
+        day = result["days"][0]
+        self.assertEqual((day["quality"], day["reliability_accepted"]), (quality, accepted))
+        self.assertEqual(result["open_day_quality"], {quality: 1})
+        self.assertEqual(result["reliability_accepted_days"], int(accepted))
+        self.assertEqual(day["historical_evidence"]["selected"]["revision"], revision)
+        self.assertIn(f"## {DAY_ID} · {quality}", render_day(day))
+        if quality == "UNKNOWN":
+            self.assertIn("newer_report_revision_unverified", render_day(day))
+            current = day["historical_evidence"]["current_read"]
+            self.assertEqual(current["selected_quality"], "PASS")
+            self.assertTrue(current["unverified_newer_revisions"])
+        return day
+
+    def test_missing_latest_review_publication_keeps_old_pass_historical(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY)) as db:
+            _, latest, previous, pointer, journal = self.repeated_publication(db)
+            original = pointer.read_bytes()
+            revision = pointer.parent / "revisions" / (json.loads(original)["revision"] + ".json")
+            revision_bytes = revision.read_bytes()
+            journal.unlink()
+            day = self.assert_day_selection(latest, "UNKNOWN", False, previous)
+            self.assertIn("stage pointer has no verified publication", render_day(day))
+            self.assertEqual(pointer.read_bytes(), original)
+            self.assertEqual(revision.read_bytes(), revision_bytes)
+
+    def test_missing_latest_close_publication_keeps_old_pass_historical(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY)) as db:
+            _, latest, previous, _, journal = self.repeated_publication(db, "close")
+            journal.unlink()
+            self.assert_day_selection(latest, "UNKNOWN", False, previous)
+
+    def test_corrupt_latest_journal_is_scoped_by_bound_pointer(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY)) as db:
+            first, latest, previous, _, journal = self.repeated_publication(db)
+            damaged = journal.read_bytes() + b" "
+            journal.write_bytes(damaged)
+            self.assert_day_selection(latest, "UNKNOWN", False, previous)
+            self.assert_day_selection(first, "PASS", True, previous)
+            with db:
+                db.execute("UPDATE market_bars SET first_received_us=last_received_us WHERE id=1")
+            recovered_at = latest + SECOND
+            recovered = publish_day(self.config, make_report(self.config, DAY, recovered_at), "review", recovered_at)
+            self.assert_day_selection(recovered_at, "PASS", True, recovered)
+            self.assert_day_selection(latest, "UNKNOWN", False, previous)
+            self.assert_day_selection(first, "PASS", True, previous)
+            self.assertEqual(journal.read_bytes(), damaged)
+
+    def test_pointer_damage_alone_preserves_verified_review(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY)) as db:
+            _, latest, _, pointer, _ = self.repeated_publication(db)
+            now = latest + SECOND
+            with db:
+                db.execute("UPDATE market_bars SET first_received_us=last_received_us WHERE id=1")
+            digest = publish_day(self.config, make_report(self.config, DAY, now), "review", now)
+            valid = json.loads(pointer.read_bytes())
+            for changes in ({"revision": "../invalid"}, {"revision": "f" * 64},
+                            {"cutoff_us": now + SECOND, "attempted_us": now + SECOND},
+                            {"attempted_us": now + SECOND}):
+                with self.subTest(changes=changes):
+                    pointer.write_text(json.dumps({**valid, **changes}))
+                    day = self.assert_day_selection(now + SECOND, "PASS", True, digest)
+                    self.assertTrue(day["historical_evidence"]["validation_errors"])
+
+    def test_missing_old_journal_preserves_latest_verified_review(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY)) as db:
+            _, latest, previous, pointer, _ = self.repeated_publication(db)
+            digest = json.loads(pointer.read_bytes())["revision"]
+            old, = (p for p in (pointer.parent / "history").glob("*.json")
+                    if json.loads(p.read_bytes())["revision"] == previous)
+            old.unlink()
+            self.assert_day_selection(latest, "FAIL", False, digest)
+
+    def test_auto_republishes_at_missing_publication_cutoff(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY)) as db:
+            first, latest, previous, pointer, journal = self.repeated_publication(db)
+            journal.unlink()
+            self.assert_day_selection(latest, "UNKNOWN", False, previous)
+            with db:
+                db.execute("UPDATE market_bars SET first_received_us=last_received_us WHERE id=1")
+            older = publish_day(self.config, make_report(self.config, DAY, first), "review", latest + SECOND)
+            self.assert_day_selection(latest, "UNKNOWN", False, older)
+            reconcile(self.config, DAY, "review", first, latest + 2 * SECOND, skip_completed=True)
+            repaired = json.loads(pointer.read_bytes())
+            self.assertEqual(repaired["cutoff_us"], latest)
+            self.assert_day_selection(latest, "PASS", True, repaired["revision"])
+            self.assert_day_selection(first, "PASS", True, older)
+
+    def test_missing_middle_day_publication_breaks_pass_streak_in_cli(self):
+        self.formal_lock()
+        dates = [date(2026, 12, 30), DAY, date(2027, 1, 4)]
+        with closing(self.full_day(DAY)) as db:
+            _, _, _, _, journal = self.repeated_publication(db)
+        for day in (dates[0], dates[-1]):
+            with closing(self.full_day(day)):
+                end = at(day, 16)
+                publish_day(self.config, make_report(self.config, day, end), "close", end)
+        cutoff = at(dates[-1], 16)
+        state = self.config["state"]
+        config_path = state / "config.json"
+        config_path.write_text(json.dumps(self.config, default=str))
+        output = state / "manual" / "regression"
+        args = ["observation", "--config", str(config_path), "summary", "--from", "20261230",
+                "--to", "20270104", "--cutoff", stamp(cutoff), "--output", str(output)]
+        for quality in ("FAIL", "UNKNOWN"):
+            with (patch.object(sys, "argv", args),
+                  patch("scripts.runtime_observation.datetime", wraps=datetime) as clock):
+                clock.now.return_value = datetime.fromisoformat(stamp(cutoff))
+                self.assertEqual(main(), 0)
+            report = json.loads(output.with_suffix(".json").read_bytes())
+            counts = tuple(report[key] for key in ("reliability_accepted_days", "current_consecutive_reliability_days",
+                                                   "longest_consecutive_reliability_days"))
+            self.assertEqual(counts, (2, 1, 1))
+            self.assertEqual(report["open_day_quality"], {"PASS": 2, quality: 1})
+            markdown = output.with_suffix(".md").read_text()
+            self.assertIn("可靠性通过 2，当前连续 1，最长连续 1", markdown)
+            self.assertIn(f"## {DAY_ID} · {quality}", markdown)
+            if quality == "FAIL":
+                journal.unlink()
+
+    def test_historical_cutoff_excludes_missing_later_review_and_keeps_its_gap(self):
+        self.formal_lock()
+        with closing(self.full_day(DAY)) as db:
+            first, latest, previous, _, journal = self.repeated_publication(db)
+            journal.unlink()
+            historical = self.assert_day_selection(first, "PASS", True, previous)
+            self.assertEqual(historical["historical_evidence"]["current_read"]["last_attempt"]["cutoff_us"], first)
+            self.assert_day_selection(latest, "UNKNOWN", False, previous)
+            with db:
+                db.execute("UPDATE market_bars SET first_received_us=last_received_us WHERE id=1")
+            recovered_at = latest + SECOND
+            recovered = publish_day(self.config, make_report(self.config, DAY, recovered_at), "review", recovered_at)
+            self.assert_day_selection(recovered_at, "PASS", True, recovered)
+            self.assert_day_selection(latest, "UNKNOWN", False, previous)
+            self.assert_day_selection(first, "PASS", True, previous)
 
     def test_failed_days_are_rendered_published_and_scheduled_with_empty_sources(self):
         cases = [
